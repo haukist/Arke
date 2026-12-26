@@ -30,14 +30,31 @@ pub struct Identity {
 }
 
 impl Identity {
-    /// The signed-in user's details, from the environment.
+    /// The signed-in user's details, from the environment (with Unix/macOS fallbacks).
     #[must_use]
     pub fn from_env() -> Self {
         let var = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+        let hostname_file = || {
+            #[cfg(unix)]
+            {
+                std::fs::read_to_string("/etc/hostname")
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            }
+            #[cfg(not(unix))]
+            {
+                None
+            }
+        };
         Self {
-            profile: var("USERPROFILE"),
-            user: var("USERNAME"),
-            computer: var("COMPUTERNAME"),
+            profile: var("USERPROFILE").or_else(|| var("HOME")),
+            user: var("USERNAME")
+                .or_else(|| var("USER"))
+                .or_else(|| var("LOGNAME")),
+            computer: var("COMPUTERNAME")
+                .or_else(|| var("HOSTNAME"))
+                .or_else(hostname_file),
         }
     }
 }
@@ -110,14 +127,20 @@ const KNOWN: &[&str] = &[
 
 /// Account folders under `X:\Users\` that belong to nobody.
 const SHARED_PROFILES: &[&str] = &["All Users", "Default", "Default User", "Public"];
+/// Account folders under macOS `/Users/` that belong to nobody.
+const MAC_SHARED_PROFILES: &[&str] = &["Shared"];
 
 /// Hosts that are not private (update checks).
 const PUBLIC_HOSTS: &[&str] = &["github.com", "githubusercontent.com"];
 
-/// URL schemes whose host is a server the user connected to.
+/// URL schemes whose host (or path) reveals a server or local file the user opened.
 const SERVER_SCHEMES: &[&str] = &[
-    "sftp", "ssh", "ftp", "dav", "davs", "webdav", "webdavs", "http", "https",
+    "sftp", "ssh", "ftp", "dav", "davs", "webdav", "webdavs", "http", "https", "smb", "file",
+    "archive", "mtp",
 ];
+
+/// Unix mount and temporary roots whose child segments are masked when `mask_names` is true.
+const UNIX_ROOTS: &[&str] = &["/run/media/", "/media/", "/mnt/", "/tmp/", "/var/tmp/"];
 
 /// Returns `text` without the details of `who`, see the module docs.
 #[must_use]
@@ -137,10 +160,11 @@ pub fn scrub(text: &str, who: &Identity, mask_names: bool) -> String {
     out = servers(&out, mask_names);
     if mask_names {
         out = mask_below(&out, PROFILE);
-        // Other accounts' folders (`X:\Users\<user>`), and folders anywhere else: as personal,
-        // `D:\data\Taxes 2025` was named in reports (#1409).
+        // Other accounts' folders (`X:\Users\<user>`, `/home/<user>`), and folders anywhere else:
+        // as personal, `D:\data\Taxes 2025` was named in reports (#1409).
         out = mask_below(&out, USER);
         out = mask_drives(&out);
+        out = mask_unix_roots(&out);
     }
     for (name, token) in [(&who.user, USER), (&who.computer, COMPUTER)] {
         if let Some(name) = name.as_deref().map(str::trim)
@@ -289,20 +313,36 @@ fn unmatched_close(seg: &str) -> Option<usize> {
     None
 }
 
-/// `X:\Users\<name>` for accounts other than the shared ones -> `X:\Users\<user>`.
+/// `X:\Users\<name>`, `/home/<name>`, or `/Users/<name>` for accounts other than the shared
+/// ones -> `.../<user>`.
 fn other_profiles(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
     while i < text.len() {
         let rest = &text[i..];
-        if let Some(len) = match_len(rest, ":\\Users\\") {
+        let matched = match_len(rest, ":\\Users\\")
+            .map(|len| (len, SHARED_PROFILES))
+            .or_else(|| {
+                let can_start = out
+                    .chars()
+                    .last()
+                    .is_none_or(|c| starts_a_path(c) || c == ':')
+                    || out.ends_with("://");
+                if !can_start {
+                    return None;
+                }
+                match_len(rest, "/home/")
+                    .map(|len| (len, &[][..]))
+                    .or_else(|| match_len(rest, "/Users/").map(|len| (len, MAC_SHARED_PROFILES)))
+            });
+        if let Some((len, shared)) = matched {
             out.push_str(&rest[..len]);
             i += len;
             let (name, name_len) = segment(&text[i..]);
             let keep = name.is_empty()
                 || name == PROFILE
                 || name == USER
-                || SHARED_PROFILES.iter().any(|s| s.eq_ignore_ascii_case(name));
+                || shared.iter().any(|s| s.eq_ignore_ascii_case(name));
             out.push_str(if keep { name } else { USER });
             i += name_len;
             continue;
@@ -442,6 +482,32 @@ fn mask_drives(text: &str) -> String {
     out
 }
 
+/// Masks path segments under common Unix mount and temporary roots (`/run/media/`, `/media/`,
+/// `/mnt/`, `/tmp/`, `/var/tmp/`).
+fn mask_unix_roots(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        let can_start = out
+            .chars()
+            .last()
+            .is_none_or(|c| starts_a_path(c) || c == ':')
+            || out.ends_with("://");
+        if can_start && let Some(root) = UNIX_ROOTS.iter().find(|r| rest.starts_with(*r)) {
+            let lead = root.len() - 1;
+            out.push_str(&rest[..lead]);
+            i += lead;
+            i += mask_segments(&text[i..], &mut out);
+            continue;
+        }
+        let c = rest.chars().next().unwrap_or_default();
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
+}
+
 /// Whether a drive path can start after `before` in free text: where [`starts_a_path`] says, at
 /// the start, or after a `\\?\` or `\\.\` prefix. Not inside a word (`https://`, `file.rs:12`).
 fn drive_can_start(before: &str) -> bool {
@@ -489,6 +555,7 @@ fn servers(text: &str, mask_names: bool) -> String {
             }
         }
         if let Some((scheme_len, sep_len)) = url_start(rest, &out) {
+            let scheme = &rest[..scheme_len];
             let host_start = scheme_len + sep_len;
             let host_end = rest[host_start..]
                 .char_indices()
@@ -508,6 +575,12 @@ fn servers(text: &str, mask_names: bool) -> String {
             }
             out.push_str(&rest[..host_end]);
             i += host_end;
+            // `file:///...` and `archive://...` may have an empty authority followed by local paths.
+            if mask_names
+                && (scheme.eq_ignore_ascii_case("file") || scheme.eq_ignore_ascii_case("archive"))
+            {
+                i += mask_segments(&text[i..], &mut out);
+            }
             continue;
         }
         let c = rest.chars().next().unwrap_or_default();
@@ -827,5 +900,42 @@ mod tests {
         };
         assert_eq!(scrub(r"a C:\x", &who, false), r"a C:\x");
         assert_eq!(scrub("", &alice(), true), "");
+    }
+
+    #[test]
+    fn scrubs_unix_profiles_mounts_and_extra_schemes() {
+        let who = Identity::default();
+        assert_eq!(
+            scrub("open /home/bob/secret.txt", &who, false),
+            "open /home/<user>/secret.txt"
+        );
+        assert_eq!(
+            scrub("open /Users/bob/secret.txt", &who, true),
+            "open /Users/<user>/***.txt"
+        );
+        assert_eq!(
+            scrub("open /Users/Shared/data.txt", &who, false),
+            "open /Users/Shared/data.txt"
+        );
+        assert_eq!(
+            scrub("mount /mnt/usb/taxes.pdf", &who, true),
+            "mount /mnt/***/***.pdf"
+        );
+        assert_eq!(
+            scrub("smb://nas.local/share/doc.pdf", &who, true),
+            "smb://<server>/***/***.pdf"
+        );
+        assert_eq!(
+            scrub("file:///home/alice/private.pdf", &who, false),
+            "file:///home/<user>/private.pdf"
+        );
+        assert_eq!(
+            scrub("file:///home/alice/private.pdf", &who, true),
+            "file:///***/<user>/***.pdf"
+        );
+        assert_eq!(
+            scrub("mtp://phone/DCIM/photo.jpg", &who, true),
+            "mtp://<server>/***/***.jpg"
+        );
     }
 }

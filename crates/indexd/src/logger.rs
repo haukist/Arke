@@ -9,7 +9,10 @@ use parking_lot::Mutex;
 use std::io::Write;
 use std::path::Path;
 
-struct FileLog(Mutex<std::fs::File>);
+struct FileLog {
+    file: Mutex<std::fs::File>,
+    identity: arke_core::scrub::Identity,
+}
 
 impl log::Log for FileLog {
     fn enabled(&self, metadata: &log::Metadata) -> bool {
@@ -23,7 +26,8 @@ impl log::Log for FileLog {
         let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let _ = writeln!(self.0.lock(), "{secs} {} {}", record.level(), record.args());
+        let msg = arke_core::scrub::scrub(&record.args().to_string(), &self.identity, false);
+        let _ = writeln!(self.file.lock(), "{secs} {} {msg}", record.level());
     }
 
     fn flush(&self) {}
@@ -39,7 +43,11 @@ pub(crate) fn to_file(path: &Path) {
         .truncate(big)
         .open(path);
     if let Ok(file) = file
-        && log::set_boxed_logger(Box::new(FileLog(Mutex::new(file)))).is_ok()
+        && log::set_boxed_logger(Box::new(FileLog {
+            file: Mutex::new(file),
+            identity: arke_core::scrub::Identity::from_env(),
+        }))
+        .is_ok()
     {
         log::set_max_level(log::LevelFilter::Info);
     }

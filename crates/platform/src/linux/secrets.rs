@@ -59,7 +59,11 @@ impl SecretStore for SecretService {
         match load(&url.host, user) {
             Ok(secret) => secret,
             Err(err) => {
-                log::info!("keyring: no saved password read for {}: {err}", url.host);
+                log::info!(
+                    "keyring: no saved password read for {}://{}: {err}",
+                    url.scheme.as_str(),
+                    url.host
+                );
                 None
             }
         }
@@ -70,7 +74,11 @@ impl SecretStore for SecretService {
             return;
         };
         if let Err(err) = save(&url.host, user, secret) {
-            log::warn!("keyring did not save the password for {}: {err}", url.host);
+            log::warn!(
+                "keyring did not save the password for {}://{}: {err}",
+                url.scheme.as_str(),
+                url.host
+            );
         }
     }
 
@@ -80,7 +88,8 @@ impl SecretStore for SecretService {
         };
         if let Err(err) = forget(&url.host, user) {
             log::warn!(
-                "keyring did not delete the password for {}: {err}",
+                "keyring did not delete the password for {}://{}: {err}",
+                url.scheme.as_str(),
                 url.host
             );
         }

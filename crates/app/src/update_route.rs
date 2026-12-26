@@ -190,7 +190,10 @@ pub(crate) fn fetch<T, E: std::fmt::Display>(
             Ok(value)
         }
         Err(err) => {
-            log::info!("update route {host} failed ({err}), asking GitHub directly");
+            log::info!(
+                "update route {} failed ({err}), asking GitHub directly",
+                arke_core::scrub::SERVER
+            );
             let direct = request(url, None);
             if direct.is_ok() {
                 note(Used::FellBack(host, err.to_string()));

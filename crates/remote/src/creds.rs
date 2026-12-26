@@ -262,7 +262,8 @@ impl SecretStore for CredentialManager {
             }
             if Self::read(&target_name(place)).is_some() && Self::delete(&old) {
                 log::info!(
-                    "saved password for {} moved to its location's name",
+                    "saved password for {}://{} moved to its location's name",
+                    place.scheme.as_str(),
                     place.host
                 );
             }
@@ -290,7 +291,8 @@ impl SecretStore for CredentialManager {
         // SAFETY: the buffers credential points to are valid for the call.
         if let Err(err) = unsafe { CredWriteW(&raw const credential, 0) } {
             log::warn!(
-                "Credential Manager did not save credentials for {}: {err}",
+                "Credential Manager did not save credentials for {}://{}: {err}",
+                url.scheme.as_str(),
                 url.host
             );
         }
@@ -304,7 +306,8 @@ impl SecretStore for CredentialManager {
         // Logged, not returned: forgetting is a best effort, as saving is.
         if !Self::delete(&target_name(url)) {
             log::warn!(
-                "Credential Manager did not delete the credentials for {}",
+                "Credential Manager did not delete the credentials for {}://{}",
+                url.scheme.as_str(),
                 url.host
             );
         }
