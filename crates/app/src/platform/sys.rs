@@ -16,6 +16,17 @@ pub(crate) fn harden_dll_search_order() {
     }
 }
 
+/// Opens `target` (a URL or local text file) through System32's `rundll32.exe`
+/// `url.dll,FileProtocolHandler` without relying on `PATH` or the current directory.
+#[cfg(windows)]
+pub(crate) fn open_with_file_protocol_handler(target: &std::ffi::OsStr) {
+    let rundll32 = arke_platform::windows::run_command::system_exe("rundll32.exe");
+    let _ = std::process::Command::new(rundll32)
+        .arg("url.dll,FileProtocolHandler")
+        .arg(target)
+        .spawn();
+}
+
 // The current user's SID as text (`None` when it can't be read)
 #[cfg(not(windows))]
 pub(crate) use super::port::sys::current_user_sid;

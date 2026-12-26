@@ -54,17 +54,58 @@ impl Start {
     }
 }
 
+/// Returns the Windows system directory (`GetSystemDirectoryW`), falling back to
+/// `C:\Windows\System32` only if the API unexpectedly fails.
+pub fn system_dir() -> PathBuf {
+    use std::os::windows::ffi::OsStringExt as _;
+    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut buf = [0u16; 260];
+    // SAFETY: `buf` is valid writable storage for its full length.
+    let len = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+    if len > 0 && len < buf.len() {
+        return PathBuf::from(OsString::from_wide(&buf[..len]));
+    }
+    if len >= buf.len() {
+        let mut larger = vec![0u16; len];
+        // SAFETY: `larger` is valid writable storage of size `len`.
+        let written = unsafe { GetSystemDirectoryW(Some(&mut larger)) } as usize;
+        if written > 0 && written < larger.len() {
+            return PathBuf::from(OsString::from_wide(&larger[..written]));
+        }
+    }
+    PathBuf::from(r"C:\Windows\System32")
+}
+
+/// Returns the full path to a binary relative to the Windows system directory (`System32`).
+pub fn system_exe(relative: &str) -> PathBuf {
+    system_dir().join(relative)
+}
+
+/// Whether `program` is a bare name without any directory component.
+pub fn is_bare_name(program: &Path) -> bool {
+    is_name(program)
+}
+
+/// Resolves a bare command name via execution aliases or `PATH` (ignoring `.` and relative
+/// entries so the current directory is never searched). Returns `None` for paths with a directory
+/// component or names not found.
+pub fn resolve_bare_command(program: &Path) -> Option<PathBuf> {
+    if !is_name(program) {
+        return None;
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let endings = std::env::var("PATHEXT").unwrap_or_else(|_| ENDINGS.to_owned());
+    crate::terminal::alias(program).or_else(|| on_path(program, &path, &endings))
+}
+
 /// Starts `program` with `args` as its command line, as is, in `dir`. Returns once it has
 /// started; [`std::io::ErrorKind::ArgumentListTooLong`] when that line is too long to. Background
 /// thread.
 pub fn run(program: &Path, args: &OsStr, dir: &Path) -> Result<(), PlatformError> {
     debug_assert!(!arke_core::fs::is_ui_thread());
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let endings = std::env::var("PATHEXT").unwrap_or_else(|_| ENDINGS.to_owned());
-    let found = crate::terminal::alias(program).or_else(|| on_path(program, &path, &endings));
-    let system =
-        std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
-    let start = start(program, found, args, &system.join("System32"));
+    let found = resolve_bare_command(program);
+    let system = system_dir();
+    let start = start(program, found, args, &system);
     if !start.fits() {
         return Err(std::io::Error::from(std::io::ErrorKind::ArgumentListTooLong).into());
     }
@@ -252,5 +293,16 @@ mod tests {
         assert_eq!(find("other"), None);
         assert_eq!(find(r"C:\x\tool"), None);
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn system_dir_contains_cmd_and_bare_resolution_ignores_paths() {
+        let dir = system_dir();
+        assert!(dir.is_dir(), "{}", dir.display());
+        assert!(system_exe("cmd.exe").is_file());
+        assert!(is_bare_name(Path::new("pwsh.exe")));
+        assert!(!is_bare_name(Path::new(r".\pwsh.exe")));
+        assert!(!is_bare_name(Path::new(r"C:\pwsh.exe")));
+        assert_eq!(resolve_bare_command(Path::new(r".\cmd.exe")), None);
     }
 }

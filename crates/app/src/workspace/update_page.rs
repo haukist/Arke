@@ -602,9 +602,7 @@ pub(crate) fn open_url(url: &str, cx: &mut App) {
         let _ = cx;
         let url = url.to_string();
         crate::explorer::spawn_thread("open-url", move || {
-            let _ = std::process::Command::new("rundll32.exe")
-                .args(["url.dll,FileProtocolHandler", &url])
-                .spawn();
+            crate::platform::sys::open_with_file_protocol_handler(std::ffi::OsStr::new(&url));
         });
     }
     // Elsewhere the platform's own way: on Linux the desktop portal's OpenURI, else xdg-open.

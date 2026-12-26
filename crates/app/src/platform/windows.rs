@@ -2384,11 +2384,13 @@ impl Shell for WinShell {
             .next()
             .filter(char::is_ascii_alphabetic)
             .ok_or(ShellError::Unsupported)?;
-        std::process::Command::new("cleanmgr.exe")
-            .arg(format!("/d{letter}"))
-            .spawn()
-            .map(drop)
-            .map_err(|e| ShellError::Host(e.to_string()))
+        std::process::Command::new(arke_platform::windows::run_command::system_exe(
+            "cleanmgr.exe",
+        ))
+        .arg(format!("/d{letter}"))
+        .spawn()
+        .map(drop)
+        .map_err(|e| ShellError::Host(e.to_string()))
     }
 
     fn drive_look(&self, root: &Path) -> crate::drive_looks::DriveLook {
@@ -2620,7 +2622,7 @@ impl Shell for WinShell {
         let Err(err) = start_terminal(&terminal_folder(dir), None) else {
             return Ok(());
         };
-        let console = |program: &str| {
+        let console = |program: &Path| {
             std::process::Command::new(program)
                 .arg("-NoExit")
                 .current_dir(dir)
@@ -2628,7 +2630,15 @@ impl Shell for WinShell {
                 .spawn()
         };
         log::info!("no Windows Terminal ({err}): opening PowerShell");
-        console("pwsh.exe").or_else(|_| console("powershell.exe"))?;
+        if let Some(pwsh) =
+            arke_platform::windows::run_command::resolve_bare_command(Path::new("pwsh.exe"))
+            && console(&pwsh).is_ok()
+        {
+            return Ok(());
+        }
+        console(&arke_platform::windows::run_command::system_exe(
+            r"WindowsPowerShell\v1.0\powershell.exe",
+        ))?;
         Ok(())
     }
 
@@ -2655,7 +2665,12 @@ impl Shell for WinShell {
         if terminal && start_terminal(&args, Some(dir)).is_ok() {
             return Ok(());
         }
-        shell_execute(program, &args, dir)
+        let (target, launch_dir) = resolve_run_in(
+            program,
+            dir,
+            arke_platform::windows::run_command::resolve_bare_command,
+        );
+        shell_execute(&target, &args, launch_dir.as_deref())
     }
 
     fn run_program(&self, program: &Path, args: &std::ffi::OsStr) -> Result<(), ShellError> {
@@ -4079,18 +4094,42 @@ fn set_default_app_dialog(
     }
 }
 
-/// Starts `program` in `dir` via ShellExecuteEx, which resolves PATH and app execution aliases.
-fn shell_execute(program: &str, args: &str, dir: &Path) -> Result<(), ShellError> {
+/// Resolves bare command names against `PATH`/aliases before invoking `ShellExecuteExW`.
+/// If a bare name cannot be resolved (e.g. an App Paths entry or URL), `lpDirectory` is omitted
+/// (`None`) so Windows never searches the untrusted `dir` for a planted binary.
+fn resolve_run_in(
+    program: &str,
+    dir: &Path,
+    resolve: impl FnOnce(&Path) -> Option<PathBuf>,
+) -> (std::ffi::OsString, Option<PathBuf>) {
+    let path = Path::new(program);
+    if !arke_platform::windows::run_command::is_bare_name(path) {
+        return (std::ffi::OsString::from(program), Some(dir.to_path_buf()));
+    }
+    match resolve(path) {
+        Some(found) => (found.into_os_string(), Some(dir.to_path_buf())),
+        None => (std::ffi::OsString::from(program), None),
+    }
+}
+
+/// Starts `program` in `dir` (when given) via ShellExecuteEx, which resolves App Paths and URLs.
+fn shell_execute(
+    program: &std::ffi::OsStr,
+    args: &str,
+    dir: Option<&Path>,
+) -> Result<(), ShellError> {
     let file = wide(program);
     let params = wide(args);
-    let directory = wide(dir.as_os_str());
+    let directory = dir.map(|d| wide(d.as_os_str()));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         // No Windows error dialog for a missing program; Arke reports it itself.
         fMask: SEE_MASK_NOASYNC | windows::Win32::UI::Shell::SEE_MASK_FLAG_NO_UI,
         lpFile: PCWSTR(file.as_ptr()),
         lpParameters: PCWSTR(params.as_ptr()),
-        lpDirectory: PCWSTR(directory.as_ptr()),
+        lpDirectory: directory
+            .as_ref()
+            .map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };
@@ -4176,7 +4215,28 @@ fn split_command(line: &str) -> (&str, &str) {
 
 #[cfg(test)]
 mod command_tests {
-    use super::{split_command, through_terminal};
+    use super::{resolve_run_in, split_command, through_terminal};
+
+    #[test]
+    fn resolve_run_in_omits_dir_for_unresolved_bare_names() {
+        let dir = std::path::Path::new(r"C:\Downloads");
+        let resolved = std::path::PathBuf::from(r"C:\Program Files\App\tool.exe");
+        assert_eq!(
+            resolve_run_in("tool", dir, |_| Some(resolved.clone())),
+            (resolved.into_os_string(), Some(dir.to_path_buf()))
+        );
+        assert_eq!(
+            resolve_run_in("unknown", dir, |_| None),
+            (std::ffi::OsString::from("unknown"), None)
+        );
+        assert_eq!(
+            resolve_run_in(r"C:\Tools\app.exe", dir, |_| unreachable!()),
+            (
+                std::ffi::OsString::from(r"C:\Tools\app.exe"),
+                Some(dir.to_path_buf())
+            )
+        );
+    }
 
     /// PowerShell and cmd go through Windows Terminal with the current folder; others don't.
     #[test]

@@ -264,10 +264,7 @@ fn open_licenses(cx: &mut gpui::App) {
         }
         // Windows' own way needs no window's thread.
         #[cfg(windows)]
-        let _ = std::process::Command::new("rundll32.exe")
-            .arg("url.dll,FileProtocolHandler")
-            .arg(&path)
-            .spawn();
+        crate::platform::sys::open_with_file_protocol_handler(path.as_os_str());
         Some(path)
     });
     #[cfg(windows)]
