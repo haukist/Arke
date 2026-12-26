@@ -761,10 +761,10 @@ fn respond(
                     format!("no command has the id \"{id}\""),
                 ));
             };
-            if command.changes_files {
+            if !crate::commands::api_allowed(command) {
                 return Err(ApiError::new(
                     ErrorCode::NotAllowed,
-                    format!("\"{id}\" changes files, which the API doesn't do"),
+                    format!("\"{id}\" is not allowed through the API"),
                 ));
             }
             Ok((
@@ -1792,6 +1792,7 @@ mod tests {
             "redo",
             "copy_to_peer",
             "move_to_peer",
+            "open_terminal",
         ] {
             let request = format!(r#"{{"v":1,"cmd":"run","id":"{blocked}"}}"#);
             assert_eq!(code(&request), "not_allowed", "{blocked}");
@@ -1808,7 +1809,14 @@ mod tests {
             .map(|c| c["id"].as_str().unwrap())
             .collect();
         assert!(ids.contains(&"refresh") && ids.contains(&"new_tab"));
-        for blocked in ["paste", "delete", "undo", "copy_to_peer", "move_to_peer"] {
+        for blocked in [
+            "paste",
+            "delete",
+            "undo",
+            "copy_to_peer",
+            "move_to_peer",
+            "open_terminal",
+        ] {
             assert!(!ids.contains(&blocked), "{blocked}");
         }
         for command in value["commands"].as_array().unwrap() {

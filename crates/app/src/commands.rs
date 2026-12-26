@@ -622,9 +622,16 @@ pub(crate) fn moves_focus(id: &str) -> bool {
     MOVES_FOCUS.contains(&id)
 }
 
-/// The commands the integration API may run (`api.rs`): all but the ones that change files.
+/// Whether the integration API (`api.rs`) may run `command`: commands that change files or spawn
+/// an interactive shell are refused.
+pub(crate) fn api_allowed(command: &Command) -> bool {
+    !command.changes_files && command.id != "open_terminal"
+}
+
+/// The commands the integration API may run (`api.rs`): all but the ones that change files or
+/// spawn a shell.
 pub(crate) fn runnable() -> impl Iterator<Item = &'static Command> {
-    COMMANDS.iter().filter(|c| !c.changes_files)
+    COMMANDS.iter().filter(|c| api_allowed(c))
 }
 
 /// Stored shortcut changes: command id to keys.

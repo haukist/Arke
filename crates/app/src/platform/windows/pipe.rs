@@ -14,14 +14,20 @@ use arke_indexd::sec::{
     OwnedHandle, SecurityDescriptor, current_user_sid, is_plain_sid, token_user_sid,
 };
 use windows::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ,
-    GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_OPERATION_ABORTED,
+    ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
+    INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
-use windows::Win32::Security::{RevertToSelf, SECURITY_ATTRIBUTES, TOKEN_QUERY};
+use windows::Win32::Security::{
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, RevertToSelf,
+    SECURITY_ATTRIBUTES, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel,
+};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_MODE,
-    FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_MODE,
+    OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+    WriteFile,
 };
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeServerProcessId,
     ImpersonateNamedPipeClient, PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS,
@@ -29,7 +35,10 @@ use windows::Win32::System::Pipes::{
     WaitNamedPipeW,
 };
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
-use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThread, OpenThreadToken};
+use windows::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, OpenProcess,
+    OpenProcessToken, OpenThreadToken, PROCESS_QUERY_LIMITED_INFORMATION, WaitForSingleObject,
+};
 use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 use windows::core::{Owned, PCWSTR};
 
@@ -40,6 +49,10 @@ use crate::instance::{
 
 /// Max message size: paths up to 32767 UTF-16 units plus the other fields.
 const MAX_MESSAGE_BYTES: usize = 128 * 1024;
+/// Server-side per-operation I/O timeout (matches Linux `instance.rs`).
+const SERVER_IO_TIMEOUT_MS: u32 = 5_000;
+/// `SECURITY_MANDATORY_HIGH_RID` (winnt.h).
+const HIGH_INTEGRITY_RID: u32 = 0x3000;
 
 fn pipe_name() -> Vec<u16> {
     let mut session = 0u32;
@@ -85,22 +98,89 @@ pub(crate) struct Listener {
     /// The user SID text (the only account besides SYSTEM the pipe's ACL names, and the only one
     /// a client may run as).
     sid: String,
+    /// This process's mandatory integrity level RID; clients with a lower level are rejected.
+    integrity_rid: u32,
 }
 
-/// The pipe's ACL: full access for SYSTEM and for `sid` only, inherited from nobody. Without it
-/// the default ACL lets every local user read from the pipe.
-fn pipe_sddl(sid: &str) -> Option<String> {
+/// The pipe's ACL: full access for SYSTEM and for `sid` only, inherited from nobody. When the
+/// server runs elevated (`high_integrity`), also attach a High Mandatory Integrity Label so
+/// Medium-integrity processes cannot open the pipe and bypass UAC.
+fn pipe_sddl(sid: &str, high_integrity: bool) -> Option<String> {
     // The SID goes into SDDL text, so nothing but a plain numeric SID may through.
-    is_plain_sid(sid).then(|| format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})"))
+    if !is_plain_sid(sid) {
+        return None;
+    }
+    let sacl = if high_integrity {
+        "S:(ML;;NW;;;HI)"
+    } else {
+        ""
+    };
+    Some(format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid}){sacl}"))
 }
 
-/// Whether a client running as `client` may use the pipe of the user `own`.
-fn client_allowed(own: &str, client: &str) -> bool {
-    own == client
+/// Whether a client running as `client_sid` at integrity level `client_il` may use the pipe of
+/// `own_sid` running at `own_il`.
+fn client_allowed(own_sid: &str, own_il: u32, client_sid: &str, client_il: u32) -> bool {
+    own_sid == client_sid && client_il >= own_il
+}
+
+/// Reads the mandatory integrity level RID of `token` (e.g. `0x2000` Medium, `0x3000` High).
+fn token_integrity_rid(token: HANDLE) -> Option<u32> {
+    let mut len = 0u32;
+    // Ignored: size query fails by design and fills `len`.
+    // SAFETY: first call only asks for the required buffer size.
+    let _ = unsafe { GetTokenInformation(token, TokenIntegrityLevel, None, 0, &raw mut len) };
+    if (len as usize) < size_of::<TOKEN_MANDATORY_LABEL>() || len > 64 * 1024 {
+        return None;
+    }
+    let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+    // SAFETY: `buf` holds at least `len` bytes and is 8-byte aligned.
+    unsafe {
+        GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            Some(buf.as_mut_ptr().cast()),
+            len,
+            &raw mut len,
+        )
+    }
+    .ok()?;
+    if (len as usize) < size_of::<TOKEN_MANDATORY_LABEL>() {
+        return None;
+    }
+    // SAFETY: `buf` starts with a valid `TOKEN_MANDATORY_LABEL` whose SID points into `buf`.
+    let label = unsafe { &*buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>() };
+    // SAFETY: `label.Label.Sid` is a valid SID inside `buf`.
+    let count_ptr = unsafe { GetSidSubAuthorityCount(label.Label.Sid) };
+    if count_ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `count_ptr` is non-null and points into `buf`.
+    let count = unsafe { *count_ptr };
+    if count == 0 {
+        return None;
+    }
+    // SAFETY: `count - 1` is strictly less than the SID's sub-authority count.
+    let rid_ptr = unsafe { GetSidSubAuthority(label.Label.Sid, u32::from(count - 1)) };
+    if rid_ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `rid_ptr` is non-null and points into `buf`.
+    Some(unsafe { *rid_ptr })
+}
+
+fn current_integrity_rid() -> Option<u32> {
+    let mut token = HANDLE::default();
+    // SAFETY: returns a pseudo handle that needs no closing.
+    let process = unsafe { GetCurrentProcess() };
+    // SAFETY: `token` is a valid out pointer.
+    unsafe { OpenProcessToken(process, TOKEN_QUERY, &raw mut token) }.ok()?;
+    let token = OwnedHandle(token);
+    token_integrity_rid(token.0)
 }
 
 fn create_instance(name: &[u16], first: bool, sddl: &str) -> Option<Pipe> {
-    let mut open_mode = PIPE_ACCESS_DUPLEX;
+    let mut open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
     if first {
         open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
     }
@@ -166,15 +246,24 @@ fn listen_at(name: Vec<u16>) -> Option<Listener> {
 
 /// [`listen_at`] for the user `sid`.
 fn listen_as(name: Vec<u16>, sid: String) -> Option<Listener> {
-    let sddl = pipe_sddl(&sid)?;
+    let Some(integrity_rid) = current_integrity_rid() else {
+        log::error!("resident pipe: cannot read this process's integrity level, not serving");
+        return None;
+    };
+    let sddl = pipe_sddl(&sid, integrity_rid >= HIGH_INTEGRITY_RID)?;
     let first = create_instance(&name, true, &sddl)?;
-    Some(Listener { first, name, sid })
+    Some(Listener {
+        first,
+        name,
+        sid,
+        integrity_rid,
+    })
 }
 
-/// The user SID of the process on the other end of a connected server pipe, read by impersonating
-/// it for an instant (identification only; the thread reverts before anything else runs). Only
-/// works once data has been read from the pipe.
-fn client_sid(pipe: &Pipe) -> Option<String> {
+/// The user SID and mandatory integrity level RID of the process on the other end of a connected
+/// server pipe, read by impersonating it for an instant (identification only; the thread reverts
+/// before anything else runs). Only works once data has been read from the pipe.
+fn client_identity(pipe: &Pipe) -> Option<(String, u32)> {
     // SAFETY: pipe.0 is a valid, connected pipe handle.
     unsafe { ImpersonateNamedPipeClient(*pipe.0) }.ok()?;
     let mut token = HANDLE::default();
@@ -190,7 +279,103 @@ fn client_sid(pipe: &Pipe) -> Option<String> {
     }
     opened.ok()?;
     let token = OwnedHandle(token);
-    token_user_sid(token.0)
+    Some((token_user_sid(token.0)?, token_integrity_rid(token.0)?))
+}
+
+/// Creates an unnamed manual-reset event for one overlapped pipe call.
+fn make_event() -> windows::core::Result<Owned<HANDLE>> {
+    // SAFETY: manual-reset, initially nonsignaled, unnamed event.
+    let handle = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }?;
+    // SAFETY: CreateEventW returned a newly owned handle.
+    Ok(unsafe { Owned::new(handle) })
+}
+
+/// Finishes a pending overlapped pipe operation, cancelling and draining it on timeout or wait
+/// failure so the kernel never writes into freed memory.
+fn finish_overlapped(
+    pipe: &Pipe,
+    overlapped: &mut OVERLAPPED,
+    timeout_ms: u32,
+) -> windows::core::Result<u32> {
+    // SAFETY: hEvent is a valid manual-reset event owned by the caller.
+    let wait = unsafe { WaitForSingleObject(overlapped.hEvent, timeout_ms) };
+    if wait != WAIT_OBJECT_0 {
+        // Always cancel and wait via GetOverlappedResult below so `overlapped` and its buffer
+        // stay valid until the kernel is done with them, even on WAIT_TIMEOUT or WAIT_FAILED.
+        // SAFETY: pipe and overlapped are valid and still live.
+        let _ = unsafe { CancelIoEx(*pipe.0, Some(overlapped)) };
+    }
+    let mut transferred = 0u32;
+    // SAFETY: waits until the kernel releases `overlapped` and its buffer.
+    unsafe { GetOverlappedResult(*pipe.0, overlapped, &raw mut transferred, true) }?;
+    Ok(transferred)
+}
+
+fn connect_overlapped(pipe: &Pipe) -> windows::core::Result<()> {
+    let event = make_event()?;
+    let mut overlapped = Box::new(OVERLAPPED {
+        hEvent: *event,
+        ..Default::default()
+    });
+    // SAFETY: pipe is an overlapped server handle; overlapped stays pinned on the heap until done.
+    let res = unsafe { ConnectNamedPipe(*pipe.0, Some(&raw mut *overlapped)) };
+    match res {
+        Ok(()) => Ok(()),
+        Err(err) if err.code() == ERROR_IO_PENDING.to_hresult() => {
+            finish_overlapped(pipe, &mut overlapped, u32::MAX).map(drop)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn read_overlapped(pipe: &Pipe, buf: &mut [u8], timeout_ms: u32) -> windows::core::Result<u32> {
+    let event = make_event()?;
+    let mut overlapped = Box::new(OVERLAPPED {
+        hEvent: *event,
+        ..Default::default()
+    });
+    let mut read = 0u32;
+    // SAFETY: buf and overlapped live until finish_overlapped returns.
+    let res = unsafe {
+        ReadFile(
+            *pipe.0,
+            Some(buf),
+            Some(&raw mut read),
+            Some(&raw mut *overlapped),
+        )
+    };
+    match res {
+        Ok(()) => Ok(read),
+        Err(err) if err.code() == ERROR_IO_PENDING.to_hresult() => {
+            finish_overlapped(pipe, &mut overlapped, timeout_ms)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn write_overlapped(pipe: &Pipe, bytes: &[u8], timeout_ms: u32) -> windows::core::Result<u32> {
+    let event = make_event()?;
+    let mut overlapped = Box::new(OVERLAPPED {
+        hEvent: *event,
+        ..Default::default()
+    });
+    let mut written = 0u32;
+    // SAFETY: bytes and overlapped live until finish_overlapped returns.
+    let res = unsafe {
+        WriteFile(
+            *pipe.0,
+            Some(bytes),
+            Some(&raw mut written),
+            Some(&raw mut *overlapped),
+        )
+    };
+    match res {
+        Ok(()) => Ok(written),
+        Err(err) if err.code() == ERROR_IO_PENDING.to_hresult() => {
+            finish_overlapped(pipe, &mut overlapped, timeout_ms)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Handle requests on a background thread. `handler` returns `true` when handled (e.g. the window
@@ -203,7 +388,8 @@ pub(crate) fn serve<R: Into<Reply>>(
     serve_for(listener, own, handler);
 }
 
-/// [`serve`], answering only clients that run as the user `allowed`; the others are dropped.
+/// [`serve`], answering only clients that run as the user `allowed` at or above this process's
+/// integrity level; the others are dropped.
 fn serve_for<R: Into<Reply>>(
     listener: Listener,
     allowed: String,
@@ -212,15 +398,19 @@ fn serve_for<R: Into<Reply>>(
     let spawned = std::thread::Builder::new()
         .name("arke-instance".into())
         .spawn(move || {
-            let Listener { first, name, sid } = listener;
+            let Listener {
+                first,
+                name,
+                sid,
+                integrity_rid,
+            } = listener;
             // Only fails with the instance that worked for the first one, so not realistically.
-            let Some(sddl) = pipe_sddl(&sid) else {
+            let Some(sddl) = pipe_sddl(&sid, integrity_rid >= HIGH_INTEGRITY_RID) else {
                 return;
             };
             let mut current = first;
             loop {
-                // SAFETY: current.0 is a valid pipe HANDLE; synchronous mode needs no OVERLAPPED.
-                let connected = unsafe { ConnectNamedPipe(*current.0, None) };
+                let connected = connect_overlapped(&current);
                 if let Err(err) = connected
                     && err.code() != ERROR_PIPE_CONNECTED.to_hresult()
                 {
@@ -247,13 +437,9 @@ fn serve_for<R: Into<Reply>>(
                     log::error!("cannot create next pipe instance, stopping resident service");
                     return;
                 };
-                handle_connection(&current, &allowed, &handler);
-                // Logged only: the next connection goes to the next instance either way, and this
-                // one is closed below.
-                // SAFETY: current.0 is a valid, connected pipe HANDLE.
-                if let Err(err) = unsafe { FlushFileBuffers(*current.0) } {
-                    log::debug!("resident pipe flush failed: {err}");
-                }
+                handle_connection(&current, &allowed, integrity_rid, &handler);
+                // Omit FlushFileBuffers here: it blocks indefinitely until the client reads,
+                // which would defeat `write_overlapped`'s timeout on a stalled client.
                 // SAFETY: current.0 is a valid, connected pipe HANDLE.
                 if let Err(err) = unsafe { DisconnectNamedPipe(*current.0) } {
                     log::debug!("resident pipe disconnect failed: {err}");
@@ -266,30 +452,39 @@ fn serve_for<R: Into<Reply>>(
     }
 }
 
-fn handle_connection<R: Into<Reply>>(pipe: &Pipe, allowed: &str, handler: &impl Fn(Request) -> R) {
+fn handle_connection<R: Into<Reply>>(
+    pipe: &Pipe,
+    allowed: &str,
+    own_il: u32,
+    handler: &impl Fn(Request) -> R,
+) {
     let mut buf = vec![0u8; MAX_MESSAGE_BYTES];
-    let mut read = 0u32;
-    // SAFETY: buf is valid and writable for the call; read is a valid out pointer.
-    let ok = unsafe { ReadFile(*pipe.0, Some(&mut buf), Some(&raw mut read), None) };
+    let ok = read_overlapped(pipe, &mut buf, SERVER_IO_TIMEOUT_MS);
     // The client can only be identified after something was read from the pipe. Whoever isn't the
-    // user (or can't be told) gets no reply and nothing is handled.
-    if ok.is_ok() {
-        match client_sid(pipe) {
-            Some(sid) if client_allowed(allowed, &sid) => {}
-            Some(sid) => {
-                log::warn!("resident pipe: dropped a client running as {sid}");
-                return;
-            }
-            None => {
-                log::warn!("resident pipe: dropped a client that could not be identified");
-                return;
-            }
+    // user at sufficient integrity (or can't be told) gets no reply and nothing is handled.
+    let read = match ok {
+        Ok(read) => read,
+        Err(err) if err.code() == ERROR_OPERATION_ABORTED.to_hresult() => {
+            log::warn!("resident pipe read timed out");
+            return;
+        }
+        Err(err) => {
+            log::warn!("resident pipe read failed: {err}");
+            return;
+        }
+    };
+    match client_identity(pipe) {
+        Some((sid, il)) if client_allowed(allowed, own_il, &sid, il) => {}
+        Some((sid, il)) => {
+            log::warn!("resident pipe: dropped a client running as {sid} (IL {il:#x})");
+            return;
+        }
+        None => {
+            log::warn!("resident pipe: dropped a client that could not be identified");
+            return;
         }
     }
-    let reply = if let Err(err) = ok {
-        log::warn!("resident pipe read failed: {err}");
-        Reply::Status(false)
-    } else if let Some(req) = decode(&buf[..read as usize]) {
+    let reply = if let Some(req) = decode(&buf[..read as usize]) {
         handler(req).into()
     } else {
         log::warn!("resident pipe got an unparsable message ({read} bytes)");
@@ -299,11 +494,9 @@ fn handle_connection<R: Into<Reply>>(pipe: &Pipe, allowed: &str, handler: &impl 
         Reply::Status(status) => vec![u8::from(status)],
         Reply::Data(data) => data,
     };
-    let mut written = 0u32;
     // Logged only: a client that gets no reply opens its own window, and there is no one else to
     // tell.
-    // SAFETY: bytes is valid for the call; written is a valid out pointer.
-    if let Err(err) = unsafe { WriteFile(*pipe.0, Some(&bytes), Some(&raw mut written), None) } {
+    if let Err(err) = write_overlapped(pipe, &bytes, SERVER_IO_TIMEOUT_MS) {
         log::debug!("resident pipe reply failed: {err}");
     }
 }
@@ -336,7 +529,8 @@ fn exchange(name: &[u16], message: &[u8]) -> SendOutcome {
     }
 }
 
-/// Opens a client end of the resident pipe in message mode.
+/// Opens a client end of the resident pipe in message mode with identification-only QoS, and
+/// verifies the server process belongs to the current user before any data is sent.
 fn connect(name: &[u16]) -> Result<Pipe, SendOutcome> {
     let pipe = loop {
         // SAFETY: name is a NUL-terminated UTF-16 string valid for the call.
@@ -347,7 +541,7 @@ fn connect(name: &[u16]) -> Result<Pipe, SendOutcome> {
                 FILE_SHARE_MODE(0),
                 None,
                 OPEN_EXISTING,
-                FILE_FLAGS_AND_ATTRIBUTES(0),
+                SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
                 None,
             )
         };
@@ -372,6 +566,10 @@ fn connect(name: &[u16]) -> Result<Pipe, SendOutcome> {
             }
         }
     };
+    if !server_matches_current_user(&pipe) {
+        log::warn!("resident pipe: refusing server not owned by this user");
+        return Err(SendOutcome::Failed);
+    }
     let mode = PIPE_READMODE_MESSAGE;
     // Logged, not returned: the exchange is still tried, as before.
     // SAFETY: pipe.0 is a valid pipe HANDLE; mode is valid for the call.
@@ -381,6 +579,29 @@ fn connect(name: &[u16]) -> Result<Pipe, SendOutcome> {
     }
 
     Ok(pipe)
+}
+
+/// Verifies the server process at the other end of `pipe` runs as the current user.
+fn server_matches_current_user(pipe: &Pipe) -> bool {
+    let Some(own_sid) = current_user_sid() else {
+        return false;
+    };
+    let Some(pid) = server_pid(pipe) else {
+        return false;
+    };
+    // SAFETY: plain Win32 call; no pointers.
+    let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+    else {
+        return false;
+    };
+    let process = OwnedHandle(process);
+    let mut token = HANDLE::default();
+    // SAFETY: process is a valid handle with PROCESS_QUERY_LIMITED_INFORMATION.
+    if unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &raw mut token) }.is_err() {
+        return false;
+    }
+    let token = OwnedHandle(token);
+    token_user_sid(token.0).is_some_and(|sid| sid == own_sid)
 }
 
 /// The process at the other end of a connected client pipe.
@@ -790,25 +1011,32 @@ mod tests {
     fn the_acl_names_only_system_and_the_user() {
         let sid = "S-1-5-21-1-2-3-1001";
         assert_eq!(
-            pipe_sddl(sid).as_deref(),
+            pipe_sddl(sid, false).as_deref(),
             Some("D:P(A;;GA;;;SY)(A;;GA;;;S-1-5-21-1-2-3-1001)")
         );
+        assert_eq!(
+            pipe_sddl(sid, true).as_deref(),
+            Some("D:P(A;;GA;;;SY)(A;;GA;;;S-1-5-21-1-2-3-1001)S:(ML;;NW;;;HI)")
+        );
         assert!(
-            pipe_sddl("S-1-5-18)(A;;GA;;;WD").is_none(),
+            pipe_sddl("S-1-5-18)(A;;GA;;;WD", false).is_none(),
             "no SDDL injection"
         );
-        assert!(pipe_sddl("").is_none());
-        assert!(SecurityDescriptor::from_sddl(&pipe_sddl(sid).unwrap()).is_ok());
+        assert!(pipe_sddl("", true).is_none());
+        assert!(SecurityDescriptor::from_sddl(&pipe_sddl(sid, false).unwrap()).is_ok());
+        assert!(SecurityDescriptor::from_sddl(&pipe_sddl(sid, true).unwrap()).is_ok());
     }
 
     #[test]
-    fn only_the_same_user_is_allowed() {
-        assert!(client_allowed("S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-1001"));
-        assert!(!client_allowed(
-            "S-1-5-21-1-2-3-1001",
-            "S-1-5-21-1-2-3-1002"
-        ));
-        assert!(!client_allowed("S-1-5-21-1-2-3-1001", "S-1-5-18"));
+    fn only_the_same_user_at_sufficient_integrity_is_allowed() {
+        let own = "S-1-5-21-1-2-3-1001";
+        let other = "S-1-5-21-1-2-3-1002";
+        assert!(client_allowed(own, 0x2000, own, 0x2000));
+        assert!(client_allowed(own, 0x2000, own, 0x3000));
+        assert!(client_allowed(own, 0x3000, own, 0x3000));
+        assert!(!client_allowed(own, 0x3000, own, 0x2000));
+        assert!(!client_allowed(own, 0x2000, other, 0x2000));
+        assert!(!client_allowed(own, 0x2000, "S-1-5-18", 0x4000));
     }
 
     /// The user's own Arke is still served with the ACL in place.
