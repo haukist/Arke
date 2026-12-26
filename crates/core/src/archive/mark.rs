@@ -12,6 +12,7 @@
 //! ([`super::write_new_file`]), as writing the stream would change the date again.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// The zones whose files Windows asks about: the internet, and sites the user doesn't trust.
@@ -34,29 +35,61 @@ impl Mark {
         }))
     }
 
-    /// Puts it on the file at `path`, which was just written. A drive that can't keep it (FAT)
-    /// keeps none on any file: that is no error.
-    pub(super) fn put(&self, path: &Path) {
+    /// Puts it on the file at `path`, which was just written. A drive that can't keep alternate
+    /// data streams (FAT/exFAT) keeps none on any file: that is tolerated. Other errors fail
+    /// closed so extracted files never silently lose their Mark of the Web.
+    pub(super) fn put(&self, path: &Path) -> io::Result<()> {
         let Some(mark) = &self.0 else {
-            return;
+            return Ok(());
         };
-        if let Err(error) = fs::write(stream(path), mark) {
-            log::debug!("no mark of the web on {}: {error}", path.display());
+        match fs::write(stream(path), mark) {
+            Ok(()) => Ok(()),
+            Err(error) if ads_unsupported(&error) => {
+                log::debug!("no mark of the web on {}: {error}", path.display());
+                Ok(())
+            }
+            Err(error) => {
+                log::warn!(
+                    "failed to write mark of the web on {}: {error}",
+                    path.display()
+                );
+                Err(error)
+            }
         }
     }
 
     /// [`Self::put`] on a file whose date is set already (one tar.exe wrote): it gets that date
-    /// back.
+    /// back. Removes `path` and returns the error if writing the mark fails on a stream-capable
+    /// file system.
     #[cfg(windows)]
-    pub(super) fn put_keeping_date(&self, path: &Path) {
+    pub(super) fn put_keeping_date(&self, path: &Path) -> io::Result<()> {
         if self.0.is_none() {
-            return;
+            return Ok(());
         }
         let modified = fs::metadata(path).and_then(|meta| meta.modified());
-        self.put(path);
+        if let Err(error) = self.put(path) {
+            if let Err(rm_err) = fs::remove_file(path) {
+                log::warn!("failed to remove unmarked {}: {rm_err}", path.display());
+            }
+            return Err(error);
+        }
         if let (Ok(modified), Ok(file)) = (modified, fs::File::options().write(true).open(path)) {
             let _ = file.set_modified(modified);
         }
+        Ok(())
+    }
+}
+
+/// Whether `error` indicates a file system without alternate data stream support (e.g. FAT/exFAT)
+/// rather than a path-length or permission failure.
+fn ads_unsupported(error: &io::Error) -> bool {
+    if cfg!(windows) {
+        // ERROR_INVALID_FUNCTION (1), ERROR_NOT_SUPPORTED (50), ERROR_INVALID_PARAMETER (87),
+        // ERROR_INVALID_NAME (123), ERROR_FILE_SYSTEM_LIMITATION (665). Notably excludes
+        // ERROR_PATH_NOT_FOUND (3), ERROR_ACCESS_DENIED (5), and ERROR_FILENAME_EXCED_RANGE (206).
+        matches!(error.raw_os_error(), Some(1 | 50 | 87 | 123 | 665))
+    } else {
+        true
     }
 }
 
@@ -72,9 +105,16 @@ pub fn zone_of(file: &Path) -> Option<u32> {
         .find_map(|line| line.trim().strip_prefix("ZoneId=")?.trim().parse().ok())
 }
 
-/// Where the mark of the file at `path` is kept.
+/// Where the mark of the file at `path` is kept. On Windows, absolute paths are converted to
+/// verbatim (`\\?\`) form before appending `:Zone.Identifier` so 244–259 char paths never exceed
+/// `MAX_PATH` and silently drop the stream.
 pub(crate) fn stream(path: &Path) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
+    let base = if cfg!(windows) && path.is_absolute() {
+        crate::path::verbatim(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut name = base.into_os_string();
     name.push(":Zone.Identifier");
     PathBuf::from(name)
 }

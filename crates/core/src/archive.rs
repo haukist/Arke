@@ -2021,14 +2021,31 @@ fn write_new_file(
         }
     };
     let copied = copy_entry(&file, path, &mut reader, expected, on_bytes, opts);
-    if matches!(copied, Ok(true)) {
+    let marked = if matches!(copied, Ok(true)) {
         // Writing the mark changes the date, which is set after it.
-        mark.put(path);
-        dates::set_file(&file, modified);
-    }
+        let res = mark.put(path);
+        if res.is_ok() {
+            dates::set_file(&file, modified);
+        }
+        res
+    } else {
+        Ok(())
+    };
     drop(file);
     match copied {
-        Ok(true) => Ok(Written::Done),
+        Ok(true) => match marked {
+            Ok(()) => Ok(Written::Done),
+            Err(source) => {
+                // Fail closed: never leave an unmarked file extracted from a marked archive.
+                if let Err(rm_err) = fs::remove_file(path) {
+                    log::warn!("failed to remove unmarked {}: {rm_err}", path.display());
+                }
+                Err(ArchiveError::Write {
+                    path: path.to_path_buf(),
+                    source,
+                })
+            }
+        },
         // Cancelled partway, or the archive broke off (an old tar.exe stops at a RAR entry it
         // can't decode): the half-written file would look like the real one, so it goes (#229).
         // `create_new` above made it, so it was never the user's.

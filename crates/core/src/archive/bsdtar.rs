@@ -918,7 +918,12 @@ fn place_staged(
             }
             Err(_) => {
                 // Before it moves, so it is never in the destination without its mark.
-                into.mark().put_keeping_date(&from);
+                into.mark()
+                    .put_keeping_date(&from)
+                    .map_err(|source| ArchiveError::Write {
+                        path: target.clone(),
+                        source,
+                    })?;
                 move_into_place(&from, &target)?;
                 into.placed(&target);
                 summary.files += 1;

@@ -241,6 +241,47 @@ fn a_cancelled_file_leaves_nothing_marked() {
     assert!(fs::read_dir(&out).unwrap().next().is_none(), "nothing left");
 }
 
+#[cfg(windows)]
+#[test]
+fn motw_is_written_on_244_to_259_char_paths() {
+    let sb = Sandbox::new("mark-long-path");
+    let zip = sb.0.join("one.zip");
+    write_zip(&zip, &[(b"payload.exe", b"mz")]);
+    fs::write(zone_stream(&zip), DOWNLOADED).unwrap();
+
+    // Build a directory such that `<out>\payload.exe` is 244..=259 chars long, so appending
+    // `:Zone.Identifier` (16 chars) crosses MAX_PATH (260).
+    let mut out = PathBuf::from(sb.0.as_os_str());
+    let suffix_len = r"\payload.exe".len();
+    let target_dir_len = 250 - suffix_len;
+    while out.as_os_str().len() + 1 < target_dir_len {
+        let remain = target_dir_len - out.as_os_str().len() - 1;
+        let seg = remain.min(40);
+        if seg == 0 {
+            break;
+        }
+        out.push("a".repeat(seg));
+    }
+    fs::create_dir_all(crate::path::verbatim(&out)).unwrap();
+    let extracted = out.join("payload.exe");
+    let path_len = extracted.as_os_str().len();
+    assert!(
+        (244..=259).contains(&path_len),
+        "expected 244..=259 char path, got {path_len}: {}",
+        extracted.display()
+    );
+    assert!(
+        zone_stream(&extracted)
+            .to_string_lossy()
+            .starts_with(r"\\?\"),
+        "expected verbatim ADS path"
+    );
+
+    let cancel = AtomicBool::new(false);
+    extract(&zip, &out, ArchiveKind::Zip, &opts(&cancel, &|_| {})).unwrap();
+    assert_eq!(zone_of(&extracted), Some(3));
+}
+
 /// What the mark costs: many small files, with and without it.
 #[test]
 #[ignore = "benchmark; run manually"]
