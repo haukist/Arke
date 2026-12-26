@@ -536,7 +536,14 @@ impl Shared {
         // An index of several drives saved before each had a file of its own: this merge writes
         // one file per drive instead, and the caller starts each drive's index from its file.
         if let Some(then) = self.split_instead(&index, &delta, &gone, &rules, &applied, started) {
-            drop(delta);
+            // Match `install`'s lock order (`delta` -> `index`), clear both together, and drop the
+            // old `Arc`s outside the locks so the combined mapping is released before `then()`.
+            let (old_delta, old_index) = {
+                let mut current_delta = self.delta.write();
+                let old_index = self.index.write().take();
+                (current_delta.take(), old_index)
+            };
+            drop((delta, index, old_delta, old_index));
             then();
             return true;
         }

@@ -196,9 +196,8 @@ impl Index {
     /// validation and the first search would otherwise wait on it page by page.
     pub fn open_with(path: &Path, ahead: impl FnOnce(Readahead)) -> io::Result<Self> {
         let file = open_read_only_shared(path)?;
-        // SAFETY: Read-only mapping; on Windows `file` is opened with `FILE_SHARE_READ` only and
-        // held inside `MappedFile` for the mapping's lifetime so concurrent writers/deleters are
-        // blocked at the OS level.
+        // SAFETY: Read-only mapping; see `open_read_only_shared` for the Windows share-mode
+        // invariant that keeps concurrent writers and truncators blocked while mapped.
         let map = Arc::new(unsafe { MappedFile::from_file(file)? });
         Self::from_map(map, ahead)
     }
@@ -305,8 +304,8 @@ impl Index {
     /// [`Index::open`]'s job, for the one file actually used.
     pub fn read_header(path: &Path) -> io::Result<IndexHeader> {
         let file = open_read_only_shared(path)?;
-        // SAFETY: Read-only mapping, as in `open`; `file` stays open with `FILE_SHARE_READ`
-        // until `map` is dropped before this returns.
+        // SAFETY: Read-only mapping; see `open_read_only_shared` for the Windows share-mode
+        // invariant. The mapping is dropped before this returns.
         let map = unsafe { MappedFile::from_file(file)? };
         let layout = Layout::parse(&map)?;
         let rules = layout
@@ -345,16 +344,21 @@ pub struct IndexHeader {
 /// the mapping alive while it exists.
 pub struct Readahead(Arc<MappedFile>);
 
-/// Opens `path` read-only, restricting sharing on Windows to `FILE_SHARE_READ` (`1`) so external
-/// processes cannot modify, truncate, or delete a memory-mapped index file underneath us.
+/// Opens `path` read-only, restricting sharing on Windows to `FILE_SHARE_READ | FILE_SHARE_DELETE`
+/// so external processes cannot modify or truncate a memory-mapped index file underneath us.
+/// Delete and rename remain allowed; the backing file stays alive until the mapping and handle
+/// are dropped (note that overwriting an open mapped file via replace-existing may still fail on
+/// Windows while the section is active).
 fn open_read_only_shared(path: &Path) -> io::Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt as _;
-        // FILE_SHARE_READ = 0x1 (excludes FILE_SHARE_WRITE and FILE_SHARE_DELETE).
-        opts.share_mode(1);
+        const FILE_SHARE_READ: u32 = 0x1;
+        const FILE_SHARE_DELETE: u32 = 0x4;
+        // Excludes FILE_SHARE_WRITE (0x2).
+        opts.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
     }
     opts.open(path)
 }
