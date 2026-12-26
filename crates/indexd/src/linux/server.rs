@@ -77,7 +77,7 @@ fn send(stream: &mut UnixStream, reply: &Reply) -> io::Result<()> {
 }
 
 fn receive(stream: &mut UnixStream) -> io::Result<Request> {
-    let frame = proto::read_frame(stream)?;
+    let frame = proto::read_frame_bounded(stream, proto::MAX_REQUEST_FRAME)?;
     Request::decode(&frame).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad request"))
 }
 

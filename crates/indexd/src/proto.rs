@@ -511,20 +511,36 @@ pub fn write_frame(w: &mut impl Write, payload: &[u8]) -> io::Result<()> {
     w.flush()
 }
 
-/// Reads one message. Returns `UnexpectedEof` when the other side closes.
-pub fn read_frame(r: &mut impl Read) -> io::Result<Vec<u8>> {
+/// Max frame size for requests from clients to `arke-indexd` (64 KiB).
+pub const MAX_REQUEST_FRAME: usize = 64 * 1024;
+
+/// Reads one message bounded to `max` bytes, growing the buffer incrementally so a lying length
+/// prefix cannot trigger a huge upfront allocation. Returns `UnexpectedEof` when the other side
+/// closes early.
+pub fn read_frame_bounded(r: &mut impl Read, max: usize) -> io::Result<Vec<u8>> {
     let mut len = [0u8; 4];
     r.read_exact(&mut len)?;
     let len = u32::from_le_bytes(len) as usize;
-    if len > MAX_FRAME {
+    if len > max {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "frame too large",
         ));
     }
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf)?;
+    let mut buf = Vec::with_capacity(len.min(8192));
+    r.by_ref().take(len as u64).read_to_end(&mut buf)?;
+    if buf.len() != len {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "truncated frame",
+        ));
+    }
     Ok(buf)
+}
+
+/// Reads one message. Returns `UnexpectedEof` when the other side closes.
+pub fn read_frame(r: &mut impl Read) -> io::Result<Vec<u8>> {
+    read_frame_bounded(r, MAX_FRAME)
 }
 
 #[cfg(test)]
@@ -748,6 +764,23 @@ mod tests {
         assert_eq!(
             read_frame(&mut huge.as_slice()).unwrap_err().kind(),
             io::ErrorKind::InvalidData
+        );
+        let over_req = (MAX_REQUEST_FRAME as u32 + 1).to_le_bytes();
+        assert_eq!(
+            read_frame_bounded(&mut over_req.as_slice(), MAX_REQUEST_FRAME)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        // Lying header claiming MAX_REQUEST_FRAME bytes with only 3 bytes present must fail
+        // with UnexpectedEof without allocating the full claimed size.
+        let mut lying = (MAX_REQUEST_FRAME as u32).to_le_bytes().to_vec();
+        lying.extend_from_slice(b"abc");
+        assert_eq!(
+            read_frame_bounded(&mut lying.as_slice(), MAX_REQUEST_FRAME)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
         );
     }
 }
