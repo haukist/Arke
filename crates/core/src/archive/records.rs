@@ -285,15 +285,37 @@ pub(super) struct Tail {
     before: Vec<u8>,
 }
 
+/// Upper bound on how many bytes `Tail::read` will load for a ZIP central directory tail (128 MiB),
+/// preventing crafted offsets from exhausting memory.
+const MAX_TAIL_BYTES: u64 = 128 * 1024 * 1024;
+
 impl Tail {
-    /// Reads from the central directory, which begins at `start`, to the end.
+    /// Reads from the central directory, which begins at `start`, to the end (capped at
+    /// [`MAX_TAIL_BYTES`]).
     pub(super) fn read(reader: &mut (impl Read + Seek), start: u64) -> io::Result<Self> {
+        Self::read_with_limit(reader, start, MAX_TAIL_BYTES)
+    }
+
+    fn read_with_limit(
+        reader: &mut (impl Read + Seek),
+        start: u64,
+        limit: u64,
+    ) -> io::Result<Self> {
         let before_len = start.min(APK_SIGNATURE.len() as u64);
         reader.seek(SeekFrom::Start(start - before_len))?;
         let mut before = Vec::new();
         reader.by_ref().take(before_len).read_to_end(&mut before)?;
         let mut bytes = Vec::new();
-        reader.read_to_end(&mut bytes)?;
+        reader
+            .by_ref()
+            .take(limit.saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "zip central directory tail exceeds limit",
+            ));
+        }
         Ok(Self {
             start,
             bytes,
@@ -500,5 +522,17 @@ mod tests {
         for name in ["META-INF/MANIFEST.MF", "META-INF/a/b.RSA", "x.RSA"] {
             assert!(!signs(name.as_bytes()), "{name}");
         }
+    }
+
+    #[test]
+    fn tail_read_rejects_oversized_central_directory() {
+        let data = vec![0u8; 64];
+        let mut exact = io::Cursor::new(&data);
+        let tail = Tail::read_with_limit(&mut exact, 16, 48).unwrap();
+        assert_eq!(tail.bytes().len(), 48);
+
+        let mut over = io::Cursor::new(&data);
+        let err = Tail::read_with_limit(&mut over, 16, 47).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }
