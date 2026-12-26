@@ -304,20 +304,45 @@ fn perform(reg: &dyn Registry, job: &Elevated) -> u8 {
     if done.is_ok() { 0 } else { FAILED }
 }
 
+/// Runs the elevated CLI logic with injectable environment checks for unit testing.
+/// Machine-wide registration requires an admin-protected executable path; unregistering is always
+/// permitted so existing registrations can be removed.
+fn run_cli_with(
+    args: &[String],
+    own: &Path,
+    portable: bool,
+    is_protected: impl FnOnce(&Path) -> bool,
+    reg: &dyn Registry,
+) -> u8 {
+    let Ok(job) = parse(args, own, portable) else {
+        return REFUSED;
+    };
+    if let Elevated::Register(exe) = &job
+        && !is_protected(exe)
+    {
+        return REFUSED;
+    }
+    perform(reg, &job)
+}
+
 /// `arke.exe --register-elevated "<exe>"` and `--unregister-elevated "<exe>"`, started elevated by
 /// [`SystemMachine::change`]; `None` for any other command line. Exits 0 when done,
-/// [`REFUSED`] for arguments [`parse`] refuses, [`FAILED`] when the registry refused. Writes no
-/// log (it runs before Arke's log is opened); the Arke that started it logs the exit code.
+/// [`REFUSED`] for arguments [`parse`] refuses or an unprotected registration path, [`FAILED`]
+/// when the registry refused. Writes no log (it runs before Arke's log is opened); the Arke that
+/// started it logs the exit code.
 pub(crate) fn run_cli(args: &[String]) -> Option<std::process::ExitCode> {
     let flag = args.get(1)?;
     if flag != REGISTER_ARG && flag != UNREGISTER_ARG {
         return None;
     }
     let code = match std::env::current_exe() {
-        Ok(own) => match parse(args, &own, crate::paths::is_portable()) {
-            Ok(job) => perform(&super::registry::MachineRegistry, &job),
-            Err(_) => REFUSED,
-        },
+        Ok(own) => run_cli_with(
+            args,
+            &own,
+            crate::paths::is_portable(),
+            arke_platform::windows::folder_access::is_admin_protected_exe,
+            &super::registry::MachineRegistry,
+        ),
         Err(_) => REFUSED,
     };
     Some(std::process::ExitCode::from(code))
@@ -397,6 +422,29 @@ pub(super) mod tests {
         assert_eq!(perform(&reg, &Elevated::Register(exe.clone())), 0);
         assert_eq!(reg.text(SERVER, "").unwrap(), format!("\"{EXE}\""));
         assert_eq!(perform(&reg, &Elevated::Unregister(exe)), 0);
+        assert_eq!(reg.text(SERVER, ""), None);
+    }
+
+    #[test]
+    fn register_requires_admin_protected_path_but_unregister_always_runs() {
+        let reg = MemoryRegistry::default();
+        let own = Path::new(EXE);
+        let register_args = args(&["arke.exe", REGISTER_ARG, EXE]);
+        let unregister_args = args(&["arke.exe", UNREGISTER_ARG, EXE]);
+
+        assert_eq!(
+            run_cli_with(&register_args, own, false, |_| false, &reg),
+            REFUSED
+        );
+        assert_eq!(reg.text(SERVER, ""), None);
+
+        assert_eq!(run_cli_with(&register_args, own, false, |_| true, &reg), 0);
+        assert_eq!(reg.text(SERVER, "").unwrap(), format!("\"{EXE}\""));
+
+        assert_eq!(
+            run_cli_with(&unregister_args, own, false, |_| false, &reg),
+            0
+        );
         assert_eq!(reg.text(SERVER, ""), None);
     }
 

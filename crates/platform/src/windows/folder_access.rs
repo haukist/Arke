@@ -46,7 +46,8 @@ use std::path::{Component, Path, PathBuf};
 
 use arke_core::wide;
 use windows::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_DIRECTORY, ERROR_INVALID_OWNER, HANDLE, HLOCAL, LocalFree,
+    ERROR_ACCESS_DENIED, ERROR_DIRECTORY, ERROR_INVALID_OWNER, GENERIC_ALL, GENERIC_WRITE, HANDLE,
+    HLOCAL, LocalFree,
 };
 use windows::Win32::Security::Authorization::{
     ConvertStringSidToSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW,
@@ -54,24 +55,36 @@ use windows::Win32::Security::Authorization::{
     SetSecurityInfo, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
 };
 use windows::Win32::Security::{
-    ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorControl, OWNER_SECURITY_INFORMATION,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
-    SUB_CONTAINERS_AND_OBJECTS_INHERIT, UNPROTECTED_DACL_SECURITY_INFORMATION,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
+    DACL_SECURITY_INFORMATION, GetAce, GetAclInformation, GetSecurityDescriptorControl,
+    INHERIT_ONLY_ACE, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+    UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
 use windows::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ALL_ACCESS,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_ATTRIBUTE_SYSTEM, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_NAME_OPENED, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, GETFINALPATHNAMEBYHANDLE_FLAGS, GetFileAttributesW,
-    GetFileInformationByHandle, GetFinalPathNameByHandleW, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
-    READ_CONTROL, SYNCHRONIZE, VOLUME_NAME_DOS, WRITE_DAC,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY,
+    FILE_ALL_ACCESS, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FILE_DELETE_CHILD,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
+    FILE_NAME_NORMALIZED, FILE_NAME_OPENED, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
+    GETFINALPATHNAMEBYHANDLE_FLAGS, GetFileAttributesW, GetFileInformationByHandle,
+    GetFinalPathNameByHandleW, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE,
+    VOLUME_NAME_DOS, WRITE_DAC, WRITE_OWNER,
+};
+use windows::Win32::System::SystemServices::{
+    ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, ACCESS_DENIED_OBJECT_ACE_TYPE,
+    SYSTEM_AUDIT_ACE_TYPE, SYSTEM_MANDATORY_LABEL_ACE_TYPE,
 };
 use windows::core::{Owned, PCWSTR, PWSTR};
 
 /// `NT SERVICE\TrustedInstaller`, the account Windows' servicing (Windows Modules Installer)
 /// owns its files as.
 const TRUSTED_INSTALLER: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+/// `NT AUTHORITY\SYSTEM`.
+const SYSTEM_SID: &str = "S-1-5-18";
+/// `BUILTIN\Administrators`.
+const ADMINS_SID: &str = "S-1-5-32-544";
 
 /// The refusal, when `folder`'s permissions keep the user from making files (`files`) or folders
 /// (`folders`) in it: it is opened for those rights alone, which writes nothing. `None` when they
@@ -560,6 +573,147 @@ pub fn grant_if_unprotected(path: &Path, sid: &str) -> Result<(), GrantError> {
     write_dacl(&target, keep, merged.cast_const())
 }
 
+/// Whether `sid` is one of the trusted machine principals (SYSTEM, Administrators,
+/// TrustedInstaller).
+fn is_admin_sid(sid: PSID) -> bool {
+    !sid.is_invalid()
+        && super::elevation::sid_text(sid).is_some_and(|text| {
+            matches!(text.as_str(), SYSTEM_SID | ADMINS_SID | TRUSTED_INSTALLER)
+        })
+}
+
+/// Whether `path` (a file or directory) is owned by SYSTEM, Administrators, or TrustedInstaller
+/// and has a non-null DACL that grants write/modify/ACL rights only to those principals.
+/// Fails closed (`false`) on any Win32 or parsing error.
+fn is_admin_protected_object(path: &Path) -> bool {
+    const WRITE_MASK: u32 = FILE_WRITE_DATA.0
+        | FILE_APPEND_DATA.0
+        | FILE_WRITE_EA.0
+        | FILE_WRITE_ATTRIBUTES.0
+        | FILE_DELETE_CHILD.0
+        | DELETE.0
+        | WRITE_DAC.0
+        | WRITE_OWNER.0
+        | GENERIC_WRITE.0
+        | GENERIC_ALL.0;
+
+    let name = wide(path.as_os_str());
+    let mut owner = PSID::default();
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: `name` is NUL-terminated; out pointers are valid for the call.
+    let read = unsafe {
+        GetNamedSecurityInfoW(
+            PCWSTR(name.as_ptr()),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            Some(&raw mut owner),
+            None,
+            Some(&raw mut dacl),
+            None,
+            &raw mut descriptor,
+        )
+    };
+    if read.is_err() {
+        return false;
+    }
+    let _descriptor = Local(descriptor.0);
+    if dacl.is_null() || !is_admin_sid(owner) {
+        return false;
+    }
+    let mut info = ACL_SIZE_INFORMATION::default();
+    // SAFETY: `dacl` is a valid non-null ACL owned by `_descriptor`; `info` matches
+    // `AclSizeInformation`.
+    let got_info = unsafe {
+        GetAclInformation(
+            dacl.cast_const(),
+            (&raw mut info).cast(),
+            size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    };
+    if got_info.is_err() {
+        return false;
+    }
+    for i in 0..info.AceCount {
+        let mut ace_ptr: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `dacl` is valid and `i < info.AceCount`.
+        if unsafe { GetAce(dacl.cast_const(), i, &raw mut ace_ptr) }.is_err() || ace_ptr.is_null() {
+            return false;
+        }
+        // SAFETY: `GetAce` returned a valid ACE pointer within `_descriptor`.
+        let header = unsafe { &*ace_ptr.cast::<ACE_HEADER>() };
+        match u32::from(header.AceType) {
+            ACCESS_ALLOWED_ACE_TYPE => {}
+            ACCESS_DENIED_ACE_TYPE
+            | ACCESS_DENIED_OBJECT_ACE_TYPE
+            | SYSTEM_AUDIT_ACE_TYPE
+            | SYSTEM_MANDATORY_LABEL_ACE_TYPE => continue,
+            // Fail closed on object, callback, or unknown granting ACE types.
+            _ => return false,
+        }
+        if header.AceFlags & (INHERIT_ONLY_ACE.0 as u8) != 0 {
+            continue;
+        }
+        if (header.AceSize as usize) < size_of::<ACCESS_ALLOWED_ACE>() {
+            return false;
+        }
+        // SAFETY: `header.AceType == ACCESS_ALLOWED_ACE_TYPE` and `AceSize` covers the struct.
+        let ace = unsafe { &*ace_ptr.cast::<ACCESS_ALLOWED_ACE>() };
+        if ace.Mask & WRITE_MASK == 0 {
+            continue;
+        }
+        let trustee = PSID((&raw const ace.SidStart).cast_mut().cast());
+        if !is_admin_sid(trustee) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `path` is a local, non-reparse executable protected from modification by non-admin
+/// users along the canonical file path and every ancestor directory below the drive root.
+///
+/// The drive root itself (e.g. `C:\`) is excluded because Windows grants `Users` `FILE_APPEND_DATA`
+/// there by default; requiring at least one directory below the root prevents registering an
+/// executable placed directly at `C:\arke.exe`.
+pub fn is_admin_protected_exe(path: &Path) -> bool {
+    use std::os::windows::io::AsRawHandle as _;
+    if !path.is_absolute() || arke_core::path::is_remote_path(path) {
+        return false;
+    }
+    let long = arke_core::path::verbatim(path);
+    if !long.is_file() || has_reparse_point_in_chain(&long) {
+        return false;
+    }
+    // Resolve canonical DOS path to close SUBST, mapped-drive, and 8.3 short-name mismatches.
+    let Ok(file) = std::fs::File::open(&long) else {
+        return false;
+    };
+    let Ok(resolved) = final_path_of(HANDLE(file.as_raw_handle())) else {
+        return false;
+    };
+    drop(file);
+    if arke_core::path::is_remote_path(&resolved) || has_reparse_point_in_chain(&resolved) {
+        return false;
+    }
+    // Must live inside at least one directory below the drive root.
+    if resolved.parent().and_then(Path::parent).is_none() {
+        return false;
+    }
+    let mut cur = Some(resolved.as_path());
+    while let Some(dir) = cur {
+        if dir.parent().is_none() {
+            break;
+        }
+        if !is_admin_protected_object(dir) {
+            return false;
+        }
+        cur = dir.parent();
+    }
+    true
+}
+
 /// The Win32 error code inside `err`'s HRESULT (`0x8007xxxx`), or the HRESULT's bits.
 fn win32_code(err: &windows::core::Error) -> u32 {
     let bits = err.code().0.cast_unsigned();
@@ -801,5 +955,22 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         assert!(grant_if_unprotected(&dir, "not a sid").is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn admin_protected_exe_accepts_system32_and_rejects_temp_and_unc() {
+        let windows = std::env::var_os("SystemRoot")
+            .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+        let cmd = windows.join(r"System32\cmd.exe");
+        assert!(is_admin_protected_exe(&cmd), "{}", cmd.display());
+
+        let dir = tempfile::tempdir().unwrap();
+        let temp_exe = dir.path().join("arke.exe");
+        std::fs::write(&temp_exe, b"mz").unwrap();
+        assert!(!is_admin_protected_exe(&temp_exe));
+        assert!(!is_admin_protected_exe(Path::new(
+            r"\\server\share\arke.exe"
+        )));
+        assert!(!is_admin_protected_exe(Path::new(r"arke.exe")));
     }
 }
