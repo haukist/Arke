@@ -203,6 +203,32 @@ pub fn get_text(agent: &str, url: &str, headers: &[&str]) -> Result<String, Http
     get_text_via(agent, url, headers, None)
 }
 
+/// Max response body bytes accepted by [`get_text_via`] (16 MiB).
+const MAX_TEXT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Bounded in-memory sink rejecting responses larger than `max` bytes.
+struct LimitedText {
+    buf: Vec<u8>,
+    max: usize,
+}
+
+impl Write for LimitedText {
+    fn write(&mut self, chunk: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len().saturating_add(chunk.len()) > self.max {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "response too large",
+            ));
+        }
+        self.buf.extend_from_slice(chunk);
+        Ok(chunk.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// [`get_text`] through the HTTP proxy `proxy` (`host:port`) when given.
 pub fn get_text_via(
     agent: &str,
@@ -210,9 +236,12 @@ pub fn get_text_via(
     headers: &[&str],
     proxy: Option<&str>,
 ) -> Result<String, HttpError> {
-    let mut body = Vec::new();
+    let mut body = LimitedText {
+        buf: Vec::new(),
+        max: MAX_TEXT_BYTES,
+    };
     get_via(agent, url, headers, &mut body, &mut |_, _| {}, proxy)?;
-    Ok(String::from_utf8(body)?)
+    Ok(String::from_utf8(body.buf)?)
 }
 
 #[cfg(test)]
@@ -258,6 +287,20 @@ mod tests {
         let text = super::HttpError::from(error).to_string();
         assert!(text.contains("12007"), "{text}");
         assert!(text.len() > "(12007)".len(), "{text}");
+    }
+
+    #[test]
+    fn limited_text_rejects_oversized_body() {
+        use std::io::Write as _;
+        let mut sink = super::LimitedText {
+            buf: Vec::new(),
+            max: 4,
+        };
+        assert!(sink.write_all(b"abcd").is_ok());
+        assert_eq!(
+            sink.write_all(b"e").unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
     }
 }
 

@@ -258,6 +258,9 @@ impl Write for Limited<'_> {
     }
 }
 
+/// Max response body bytes accepted from a WebDAV `PROPFIND` call (32 MiB).
+const MAX_PROPFIND_BYTES: usize = 32 * 1024 * 1024;
+
 impl DavClient {
     /// Client for the server of `url`, signing in as `url.user` with `password`.
     /// `allow_insecure`: the user explicitly allowed sending the password over plain http to
@@ -347,7 +350,20 @@ impl DavClient {
     }
 
     fn propfind(&self, path: &str, depth: &str) -> RemoteResult<Vec<DavItem>> {
+        self.propfind_with_limit(path, depth, MAX_PROPFIND_BYTES)
+    }
+
+    fn propfind_with_limit(
+        &self,
+        path: &str,
+        depth: &str,
+        limit: usize,
+    ) -> RemoteResult<Vec<DavItem>> {
         let mut body = Vec::new();
+        let mut sink = Limited {
+            out: &mut body,
+            left: limit.saturating_add(1),
+        };
         let status = self.send(
             "PROPFIND",
             path,
@@ -357,10 +373,20 @@ impl DavClient {
                 ("Content-Type", "application/xml; charset=utf-8".to_owned()),
             ],
             Body::Bytes(PROPFIND_BODY),
-            &mut body,
+            &mut sink,
             &mut |_| true,
-        )?;
+        );
+        let status = match status {
+            Ok(status) => status,
+            Err(RemoteError::Local(e)) if e.kind() == io::ErrorKind::WriteZero => {
+                return Err(RemoteError::TooLarge);
+            }
+            Err(e) => return Err(e),
+        };
         self.status("PROPFIND", status)?;
+        if body.len() > limit {
+            return Err(RemoteError::TooLarge);
+        }
         parse_multistatus(&String::from_utf8_lossy(&body))
     }
 
@@ -799,5 +825,37 @@ mod tests {
             .collect();
         took.sort();
         println!("{count} items: median {:?}, best {:?}", took[15], took[0]);
+    }
+
+    #[test]
+    fn propfind_rejects_oversized_response() {
+        struct FixedBody(&'static [u8]);
+        impl Transport for FixedBody {
+            fn send(
+                &self,
+                _req: Request<'_>,
+                out: &mut dyn Write,
+                _progress: Progress<'_>,
+            ) -> RemoteResult<u16> {
+                out.write_all(self.0).map_err(RemoteError::Local)?;
+                Ok(207)
+            }
+        }
+        let url = RemoteUrl::from_path(std::path::Path::new("https://example.com/dav/")).unwrap();
+        let client = DavClient::new(
+            &url,
+            None,
+            Arc::new(FixedBody(NEXTCLOUD.as_bytes())),
+            false,
+        );
+        assert!(
+            client
+                .propfind_with_limit("/", "1", NEXTCLOUD.len())
+                .is_ok()
+        );
+        let err = client
+            .propfind_with_limit("/", "1", NEXTCLOUD.len() - 1)
+            .unwrap_err();
+        assert!(matches!(err, RemoteError::TooLarge), "{err:?}");
     }
 }

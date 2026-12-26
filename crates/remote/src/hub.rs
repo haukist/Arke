@@ -70,6 +70,35 @@ pub struct RemotesConfig {
 
 type Slot = Arc<tokio::sync::Mutex<Option<Arc<SftpConn>>>>;
 
+/// Wraps a writer and stops transfers once more than `max` bytes are written, setting `exceeded`
+/// so callers return `RemoteError::TooLarge` even if the server lied about its file size.
+struct LimitedWriter<'a, W> {
+    inner: W,
+    written: u64,
+    max: u64,
+    exceeded: &'a mut bool,
+}
+
+impl<W: std::io::Write> std::io::Write for LimitedWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let next = self.written.saturating_add(buf.len() as u64);
+        if next > self.max {
+            *self.exceeded = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "remote file exceeds size limit",
+            ));
+        }
+        let n = self.inner.write(buf)?;
+        self.written = self.written.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 /// All remote servers (see the module docs).
 pub struct Remotes {
     /// Runs SSH; `None` only if the OS refused the worker threads (SFTP then reports an error).
@@ -657,6 +686,17 @@ impl Remotes {
         modified: Option<SystemTime>,
         sink: &dyn TransferSink,
     ) -> RemoteResult<()> {
+        self.download_file_bounded(url, dest, modified, u64::MAX, sink)
+    }
+
+    fn download_file_bounded(
+        &self,
+        url: &RemoteUrl,
+        dest: &Path,
+        modified: Option<SystemTime>,
+        max: u64,
+        sink: &dyn TransferSink,
+    ) -> RemoteResult<()> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let new = |path: &Path| {
             std::fs::File::options()
@@ -664,7 +704,7 @@ impl Remotes {
                 .create_new(true)
                 .open(path)
         };
-        let (mut out, part) = match new(dest) {
+        let (out, part) = match new(dest) {
             Ok(out) => (out, None),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && !dest.is_dir() => {
                 let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -673,7 +713,18 @@ impl Remotes {
             }
             Err(e) => return Err(e.into()),
         };
-        let result = self.download_to(url, &mut out, sink);
+        let mut exceeded = false;
+        let mut limited = LimitedWriter {
+            inner: out,
+            written: 0,
+            max,
+            exceeded: &mut exceeded,
+        };
+        let mut result = self.download_to(url, &mut limited, sink);
+        let out = limited.inner;
+        if exceeded {
+            result = Err(RemoteError::TooLarge);
+        }
         // Once it is all written, while it is still open. A drive that can't take the date
         // (FAT begins in 1980) keeps the file all the same.
         if result.is_ok()
@@ -864,7 +915,7 @@ impl Remotes {
             return Ok(local);
         }
         let part = local.with_extension("arke-part");
-        self.download_file(url, &part, entry.modified, &NoProgress)?;
+        self.download_file_bounded(url, &part, entry.modified, max, &NoProgress)?;
         let _ = std::fs::remove_file(&local);
         std::fs::rename(&part, &local)?;
         Ok(local)
@@ -872,8 +923,17 @@ impl Remotes {
 
     /// Whole file into memory, through the cache (image previews, archive listings).
     pub fn read(&self, url: &RemoteUrl, max: u64) -> RemoteResult<Vec<u8>> {
-        let local = self.fetch(url, max.min(PREVIEW_MAX))?;
-        Ok(std::fs::read(local)?)
+        use std::io::Read as _;
+        let limit = max.min(PREVIEW_MAX);
+        let local = self.fetch(url, limit)?;
+        let mut buf = Vec::new();
+        std::fs::File::open(&local)?
+            .take(limit.saturating_add(1))
+            .read_to_end(&mut buf)?;
+        if buf.len() as u64 > limit {
+            return Err(RemoteError::TooLarge);
+        }
+        Ok(buf)
     }
 
     /// The download cache folder.
@@ -1071,5 +1131,24 @@ mod tests {
         assert!(same_time(Some(t), Some(t + Duration::from_millis(900))));
         assert!(!same_time(Some(t), Some(t + Duration::from_secs(5))));
         assert!(!same_time(Some(t), None));
+    }
+
+    #[test]
+    fn limited_writer_stops_when_max_exceeded() {
+        use std::io::Write as _;
+        let mut buf = Vec::new();
+        let mut exceeded = false;
+        let mut w = LimitedWriter {
+            inner: &mut buf,
+            written: 0,
+            max: 5,
+            exceeded: &mut exceeded,
+        };
+        assert!(w.write_all(b"abc").is_ok());
+        assert!(w.write_all(b"de").is_ok());
+        assert!(!*w.exceeded);
+        assert!(w.write_all(b"f").is_err());
+        assert!(exceeded);
+        assert_eq!(buf, b"abcde");
     }
 }
