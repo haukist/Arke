@@ -13,7 +13,9 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use parking_lot::Mutex;
-use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+use windows::Win32::System::LibraryLoader::{
+    LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW, SetDefaultDllDirectories,
+};
 use windows::core::HSTRING;
 
 /// What was found for each DLL asked about, by lower-case name.
@@ -24,6 +26,17 @@ thread_local! {
     /// DLL names this thread's tests pretend are missing.
     static PRETEND_MISSING: std::cell::RefCell<Vec<String>> =
         const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Restricts process-wide default DLL search directories to `System32` so delay-loaded and
+/// dynamic system DLLs cannot be hijacked from the executable or current working directory.
+pub fn harden_search_order() -> bool {
+    // SAFETY: plain Win32 process-wide configuration with a valid constant flag.
+    if let Err(err) = unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) } {
+        log::warn!("SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) failed: {err}");
+        return false;
+    }
+    true
 }
 
 /// Whether `name` (`cldapi.dll`) can be loaded from the system folder. Looked up once per DLL and
@@ -116,5 +129,10 @@ mod tests {
             assert!(system_dll("user32.dll"));
         }
         assert!(system_dll("kernel32.dll"));
+    }
+
+    #[test]
+    fn harden_search_order_succeeds() {
+        assert!(harden_search_order());
     }
 }

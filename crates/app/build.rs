@@ -272,6 +272,10 @@ fn delay_load() {
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
         return;
     }
+    // Restrict implicit and delay-loaded system DLL resolution to System32
+    // (`LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x800`) so untrusted app-directory DLLs cannot hijack
+    // portable or elevated runs.
+    println!("cargo:rustc-link-arg-bin=arke=/DEPENDENTLOADFLAG:0x800");
     for dll in DELAY_LOADED {
         println!("cargo:rustc-link-arg-bin=arke=/DELAYLOAD:{dll}");
     }

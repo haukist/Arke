@@ -8,6 +8,14 @@
 //! `linux/sys.rs`, which replaces those it has ported); what only Windows'
 //! helper processes use (the menu and thumbnail hosts) has none.
 
+/// Locks the process DLL search path to System32 on Windows before any delay-loaded DLLs resolve.
+pub(crate) fn harden_dll_search_order() {
+    #[cfg(windows)]
+    {
+        let _ = arke_platform::windows::dll::harden_search_order();
+    }
+}
+
 // The current user's SID as text (`None` when it can't be read)
 #[cfg(not(windows))]
 pub(crate) use super::port::sys::current_user_sid;

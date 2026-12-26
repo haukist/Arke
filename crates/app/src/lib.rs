@@ -240,6 +240,8 @@ pub(crate) const INDEXD_ARG: &str = "--indexd";
 /// Runs Arke with this process's command line: what `arke.exe` does (its `main` only calls
 /// this). Returns the process's exit code.
 pub fn run() -> std::process::ExitCode {
+    // Lock DLL search order before any CLI dispatch, elevated helper, or delay-loaded call.
+    platform::sys::harden_dll_search_order();
     text_input::set_edit_labels(edit_label);
     let args = text_args();
     // Started by the system's permission prompt (Linux's `pkexec`), the program is only the
