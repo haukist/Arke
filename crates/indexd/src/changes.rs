@@ -80,7 +80,9 @@ impl<F: FnMut(u128) -> Option<PathBuf>> Resolve for Cached<F> {
 }
 
 /// Checks whether the connected user may list a directory outside profile folders.
-pub(crate) type AccessFn = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+/// Returns `Some(allowed)` when the result is cacheable (e.g. by NTFS `SecurityId`), or `None`
+/// on transient errors (such as a disappeared path) that should deny without caching.
+pub(crate) type AccessFn = Arc<dyn Fn(&Path) -> Option<bool> + Send + Sync>;
 
 /// Limits what is sent to what the connected user may see.
 #[derive(Default)]
@@ -105,6 +107,34 @@ impl Privacy {
     /// reported under another spelling of a profile would get through. When where profiles live
     /// isn't known, only the user's own profile is (none when that isn't known either).
     pub(crate) fn allows(&self, path: &Path) -> bool {
+        self.allows_inner(path, path.parent(), 0, None)
+    }
+
+    /// Like [`Self::allows`] for descending into directory `dir` during an MFT listing, reusing
+    /// cached `AccessCheck` decisions keyed by NTFS `$STANDARD_INFORMATION` `security_id` for
+    /// directories outside profile folders.
+    ///
+    /// `sec_cache` must be scoped to a single NTFS volume because `security_id` values are only
+    /// unique within one volume's `$Secure` stream.
+    pub(crate) fn allows_dir_contents(
+        &self,
+        dir: &Path,
+        security_id: u32,
+        sec_cache: &mut HashMap<u32, bool>,
+    ) -> bool {
+        // Test a synthetic child path so profile root folders (e.g. `C:\Users\Bob` or
+        // `D:\Profiles\Bob`) are denied for descending into their contents, while passing `dir`
+        // directly for the ACL check.
+        self.allows_inner(&dir.join("x"), Some(dir), security_id, Some(sec_cache))
+    }
+
+    fn allows_inner(
+        &self,
+        path: &Path,
+        access_dir: Option<&Path>,
+        security_id: u32,
+        sec_cache: Option<&mut HashMap<u32, bool>>,
+    ) -> bool {
         use arke_core::path::{key, key_within};
         use std::path::MAIN_SEPARATOR;
         if self.everything {
@@ -135,10 +165,26 @@ impl Privacy {
         if !key_within(&path_key, &profiles_key) {
             // Outside profile folders: enforce NTFS AccessCheck on the parent directory when
             // available so restricted system/shared directories stay hidden.
-            return match (&self.access, path.parent()) {
-                (Some(check), Some(dir)) => check(dir),
-                _ => true,
+            let Some(check) = &self.access else {
+                return true;
             };
+            let Some(dir) = access_dir else {
+                return false;
+            };
+            if security_id != 0
+                && let Some(&allowed) = sec_cache.as_deref().and_then(|c| c.get(&security_id))
+            {
+                return allowed;
+            }
+            let Some(allowed) = check(dir) else {
+                return false;
+            };
+            if security_id != 0
+                && let Some(cache) = sec_cache
+            {
+                cache.insert(security_id, allowed);
+            }
+            return allowed;
         }
         let Some(rest) = path_key.strip_prefix(profiles_key.as_str()) else {
             return true;
@@ -542,7 +588,7 @@ mod tests {
             profiles: Some(PathBuf::from(r"C:\Users")),
             other_profiles: vec![PathBuf::from(r"D:\Profiles\Bob")],
             mine: Some(PathBuf::from(r"C:\Users\Me")),
-            access: Some(Arc::new(|dir| !dir.starts_with(r"E:\Restricted"))),
+            access: Some(Arc::new(|dir| Some(!dir.starts_with(r"E:\Restricted")))),
             everything: false,
         };
         assert!(p.allows(Path::new(r"C:\Users\Me\doc.txt")));
@@ -551,6 +597,56 @@ mod tests {
         assert!(!p.allows(Path::new(r"D:\Profiles\Bob\Secret.txt")));
         assert!(p.allows(Path::new(r"E:\Open\file.txt")));
         assert!(!p.allows(Path::new(r"E:\Restricted\secret.txt")));
+    }
+
+    #[test]
+    fn caches_dir_access_by_nonzero_security_id_without_bypassing_profile_filters() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let p = Privacy {
+            profiles: Some(PathBuf::from(r"C:\Users")),
+            other_profiles: vec![PathBuf::from(r"D:\Profiles\Bob")],
+            mine: Some(PathBuf::from(r"C:\Users\Me")),
+            access: Some(Arc::new(move |dir| {
+                calls_ref.fetch_add(1, Ordering::Relaxed);
+                if dir.starts_with(r"E:\Transient") {
+                    None
+                } else {
+                    Some(!dir.starts_with(r"E:\Restricted"))
+                }
+            })),
+            everything: false,
+        };
+        let mut sec_cache = HashMap::new();
+
+        // Same non-zero security_id reuses the cached result.
+        assert!(p.allows_dir_contents(Path::new(r"E:\Open\a"), 42, &mut sec_cache));
+        assert!(p.allows_dir_contents(Path::new(r"E:\Open\b"), 42, &mut sec_cache));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // Different security_id is checked independently.
+        assert!(!p.allows_dir_contents(Path::new(r"E:\Restricted\a"), 99, &mut sec_cache));
+        assert!(!p.allows_dir_contents(Path::new(r"E:\Restricted\b"), 99, &mut sec_cache));
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        // security_id == 0 is never cached.
+        assert!(p.allows_dir_contents(Path::new(r"E:\Open\c"), 0, &mut sec_cache));
+        assert!(p.allows_dir_contents(Path::new(r"E:\Open\d"), 0, &mut sec_cache));
+        assert_eq!(calls.load(Ordering::Relaxed), 4);
+
+        // Transient None denies without poisoning the cache for the same security_id.
+        assert!(!p.allows_dir_contents(Path::new(r"E:\Transient\a"), 77, &mut sec_cache));
+        assert!(!sec_cache.contains_key(&77));
+        assert!(p.allows_dir_contents(Path::new(r"E:\Open\e"), 77, &mut sec_cache));
+        assert_eq!(calls.load(Ordering::Relaxed), 6);
+        assert_eq!(sec_cache.get(&77), Some(&true));
+
+        // Profile isolation still denies even when the security_id is cached as allowed.
+        assert!(!p.allows_dir_contents(Path::new(r"C:\Users\Other"), 42, &mut sec_cache));
+        assert!(!p.allows_dir_contents(Path::new(r"D:\Profiles\Bob"), 42, &mut sec_cache));
+        assert_eq!(calls.load(Ordering::Relaxed), 6);
     }
 
     #[test]

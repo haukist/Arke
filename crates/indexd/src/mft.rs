@@ -182,6 +182,8 @@ pub(crate) struct FileInfo {
     pub(crate) mtime: u32,
     /// `$STANDARD_INFORMATION` attributes; directories also get `FILE_ATTRIBUTE_DIRECTORY`.
     pub(crate) attributes: u32,
+    /// NTFS 3.0+ `$STANDARD_INFORMATION` security descriptor ID (`0` when absent or unknown).
+    pub(crate) security_id: u32,
     pub(crate) reparse_tag: u32,
     flags: u8,
 }
@@ -463,6 +465,11 @@ impl Table {
                     let info = self.slot(target);
                     info.mtime = unix_secs(mtime);
                     info.attributes |= attrs;
+                    if base == 0
+                        && let Some(sec_id) = le32(v, 0x34)
+                    {
+                        info.security_id = sec_id;
+                    }
                 }
                 ATTR_FILE_NAME => {
                     let Some(v) = attr.value() else { continue };
@@ -804,6 +811,7 @@ pub(crate) fn listing(
     let table: &Table = table;
     let mut visited = vec![false; table.files.len()];
     let mut queue: VecDeque<(u32, u32, PathBuf)> = VecDeque::new();
+    let mut sec_cache: HashMap<u32, bool> = HashMap::new();
     queue.push_back((ROOT, LISTED_ROOT, root.to_path_buf()));
     let mut next: u32 = 0;
     while let Some((dir, dir_ix, dir_path)) = queue.pop_front() {
@@ -828,7 +836,9 @@ pub(crate) fn listing(
                 let entry = Entry::new(text, EntryKind::Dir, 0, None, info.attributes);
                 let path = dir_path.join(text);
                 // Another user's profile: the folder itself is listed, its contents aren't.
-                if arke_core::index::lists_into(&entry) && privacy.allows(&path.join("x")) {
+                if arke_core::index::lists_into(&entry)
+                    && privacy.allows_dir_contents(&path, info.security_id, &mut sec_cache)
+                {
                     queue.push_back((name.file, ix, path));
                 }
             }
@@ -1744,6 +1754,45 @@ pub(crate) mod tests {
             self.ok -= 1;
             self.inner.read(offset, buf)
         }
+    }
+
+    #[test]
+    fn parses_standard_info_security_id_only_when_present_on_base_record() {
+        let mut table = Table::default();
+
+        // NTFS 3.0+ $STANDARD_INFORMATION (72 bytes) with SecurityId at offset 0x34.
+        let mut si_v3 = vec![0u8; 0x48];
+        si_v3[0x34..0x38].copy_from_slice(&0x0123_u32.to_le_bytes());
+        let mut base = record(
+            DIR,
+            0,
+            &[
+                resident(ATTR_STANDARD_INFORMATION, &si_v3),
+                file_name(u64::from(ROOT), "v3", 1),
+            ],
+        );
+        table.add(30, &mut base, SECTOR);
+        assert_eq!(table.files[30].security_id, 0x0123);
+
+        // Extension record must not overwrite base record's security_id.
+        let mut si_ext = vec![0u8; 0x48];
+        si_ext[0x34..0x38].copy_from_slice(&0x9999_u32.to_le_bytes());
+        let mut ext = record(DIR, 30, &[resident(ATTR_STANDARD_INFORMATION, &si_ext)]);
+        table.add(31, &mut ext, SECTOR);
+        assert_eq!(table.files[30].security_id, 0x0123);
+
+        // NTFS 1.2 $STANDARD_INFORMATION (48 bytes) has no SecurityId field -> defaults to 0.
+        let si_v1 = vec![0u8; 0x30];
+        let mut old = record(
+            DIR,
+            0,
+            &[
+                resident(ATTR_STANDARD_INFORMATION, &si_v1),
+                file_name(u64::from(ROOT), "v1", 1),
+            ],
+        );
+        table.add(32, &mut old, SECTOR);
+        assert_eq!(table.files[32].security_id, 0);
     }
 
     #[test]

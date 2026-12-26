@@ -398,7 +398,7 @@ impl Server {
                 let checker = Arc::new(DirAccess::new(token));
                 Arc::new(move |dir| checker.can_list(dir))
             }
-            None => Arc::new(|_| false),
+            None => Arc::new(|_| Some(false)),
         };
         let privacy = Privacy {
             profiles: profiles_dir(),
@@ -871,9 +871,9 @@ impl DirAccess {
         }
     }
 
-    fn can_list(&self, dir: &Path) -> bool {
+    fn can_list(&self, dir: &Path) -> Option<bool> {
         if let Some(&allowed) = self.cache.lock().get(dir) {
-            return allowed;
+            return Some(allowed);
         }
         let (allowed, cacheable) = self.check_acl(dir);
         if cacheable {
@@ -882,14 +882,17 @@ impl DirAccess {
                 cache.clear();
             }
             cache.insert(dir.to_path_buf(), allowed);
+            drop(cache);
+            Some(allowed)
+        } else {
+            None
         }
-        allowed
     }
 
-    /// Returns `(allowed, cacheable)`; transient missing-path errors are not cached so a
-    /// recreated directory does not stay hidden until eviction.
+    /// Returns `(allowed, cacheable)`. Descriptor fetch or `AccessCheck` errors return
+    /// `(false, false)` so transient or service-level lookup failures deny without poisoning
+    /// per-directory or volume-scoped `security_id` caches.
     fn check_acl(&self, dir: &Path) -> (bool, bool) {
-        use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
         let name = wide(dir.as_os_str());
         let mut descriptor = PSECURITY_DESCRIPTOR::default();
         // SAFETY: `name` is NUL-terminated; `descriptor` is a valid out pointer.
@@ -906,8 +909,7 @@ impl DirAccess {
             )
         };
         if status.is_err() || descriptor.0.is_null() {
-            let cacheable = status != ERROR_FILE_NOT_FOUND && status != ERROR_PATH_NOT_FOUND;
-            return (false, cacheable);
+            return (false, false);
         }
         let _descriptor = LocalBuf(descriptor.0);
         let mapping = GENERIC_MAPPING {
@@ -937,7 +939,11 @@ impl DirAccess {
                 &raw mut allowed,
             )
         };
-        (ok.is_ok() && allowed.as_bool(), true)
+        if ok.is_err() {
+            (false, false)
+        } else {
+            (allowed.as_bool(), true)
+        }
     }
 }
 
@@ -1696,7 +1702,7 @@ mod tests {
         let access = DirAccess::new(OwnedHandle(imp));
 
         let dir = tempfile::tempdir().unwrap();
-        assert!(access.can_list(dir.path()));
+        assert_eq!(access.can_list(dir.path()), Some(true));
 
         let locked = dir.path().join("locked");
         std::fs::create_dir(&locked).unwrap();
@@ -1725,6 +1731,6 @@ mod tests {
             )
         };
         assert!(set.is_ok(), "{set:?}");
-        assert!(!access.can_list(&locked));
+        assert_eq!(access.can_list(&locked), Some(false));
     }
 }
