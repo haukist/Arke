@@ -258,6 +258,45 @@ fn grow_by(capacity: usize, needed: usize) -> usize {
     (capacity / 2).max(needed).max(4096)
 }
 
+/// Read-only memory mapping paired with an optional file handle that keeps OS-level
+/// write/delete exclusion alive while mapped.
+///
+/// Field order matters: `map` must be declared before `_file` so Rust unmaps the view before
+/// closing the underlying file handle.
+pub(super) struct MappedFile {
+    map: memmap2::Mmap,
+    _file: Option<std::fs::File>,
+}
+
+impl MappedFile {
+    /// Maps `file` read-only and retains `file` for the lifetime of the mapping.
+    ///
+    /// # Safety
+    /// The caller must ensure the file cannot be modified concurrently (on Windows, open it with
+    /// `FILE_SHARE_READ` only).
+    pub(super) unsafe fn from_file(file: std::fs::File) -> std::io::Result<Self> {
+        // SAFETY: caller upholds the concurrent-modification invariant for `file`.
+        let map = unsafe { memmap2::Mmap::map(&file)? };
+        Ok(Self {
+            map,
+            _file: Some(file),
+        })
+    }
+
+    /// Wraps an already read-only anonymous mapping (not backed by a file).
+    pub(super) const fn from_anon(map: memmap2::Mmap) -> Self {
+        Self { map, _file: None }
+    }
+}
+
+impl std::ops::Deref for MappedFile {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.map
+    }
+}
+
 /// One index column: on the heap when built, mapped from the file when loaded ([`Index::open`]).
 ///
 /// [`Index::open`]: super::Index::open
@@ -266,7 +305,7 @@ pub(super) enum Column<T: Copy + 'static> {
     /// A span of the saved file. `offset` is a multiple of 8 and the mapping starts on a page
     /// boundary, so it is aligned.
     Mapped {
-        map: Arc<memmap2::Mmap>,
+        map: Arc<MappedFile>,
         offset: usize,
         len: usize,
     },
@@ -340,7 +379,7 @@ impl<T: Copy> Column<T> {
 pub(super) enum Names {
     Owned(String),
     Mapped {
-        map: Arc<memmap2::Mmap>,
+        map: Arc<MappedFile>,
         offset: usize,
         len: usize,
     },

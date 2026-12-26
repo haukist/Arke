@@ -1003,7 +1003,7 @@ impl MergePlan<'_> {
         let mut out: &mut [u8] = &mut map[..];
         self.write_to(&mut out, cancel)?;
         let map = map.make_read_only()?;
-        Index::from_map(Arc::new(map), |_| {})
+        Index::from_map(Arc::new(super::storage::MappedFile::from_anon(map)), |_| {})
     }
 }
 

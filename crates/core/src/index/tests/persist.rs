@@ -261,3 +261,25 @@ fn round_trips_through_bytes_and_rejects_garbage() {
     bytes.truncate(bytes.len() - 3);
     assert!(Index::read_from(&mut bytes.as_slice()).is_err());
 }
+
+#[cfg(windows)]
+#[test]
+fn mapped_index_blocks_concurrent_writers_until_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("index.bin");
+    let mut file = std::fs::File::create(&path).unwrap();
+    sample().write_to(&mut file).unwrap();
+    drop(file);
+
+    let mapped = Index::open(&path).unwrap();
+    let write_open = std::fs::OpenOptions::new().write(true).open(&path);
+    assert!(
+        write_open.is_err(),
+        "opening a mapped index for write must fail with sharing violation"
+    );
+    drop(mapped);
+    assert!(
+        std::fs::OpenOptions::new().write(true).open(&path).is_ok(),
+        "after unmapping, the file can be opened for write again"
+    );
+}

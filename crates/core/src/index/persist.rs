@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use super::storage::{Column, NAME_CHUNK, Names, entry_name};
+use super::storage::{Column, MappedFile, NAME_CHUNK, Names, entry_name};
 use super::{Index, MAX_ITEMS, NO_PARENT, Node, SKIPPED_WORDS};
 use crate::journal::Cursor;
 
@@ -195,17 +195,18 @@ impl Index {
     /// started there can read the file in with a few large reads ([`Readahead::run`]) while
     /// validation and the first search would otherwise wait on it page by page.
     pub fn open_with(path: &Path, ahead: impl FnOnce(Readahead)) -> io::Result<Self> {
-        let file = std::fs::File::open(path)?;
-        // SAFETY: Read-only mapping. Only Arke writes this file, and a new index is always written
-        // to the other file (see index_service), so the mapped one never changes underneath us.
-        let map = Arc::new(unsafe { memmap2::Mmap::map(&file)? });
+        let file = open_read_only_shared(path)?;
+        // SAFETY: Read-only mapping; on Windows `file` is opened with `FILE_SHARE_READ` only and
+        // held inside `MappedFile` for the mapping's lifetime so concurrent writers/deleters are
+        // blocked at the OS level.
+        let map = Arc::new(unsafe { MappedFile::from_file(file)? });
         Self::from_map(map, ahead)
     }
 
     /// An index over `map`, the bytes of a saved file (mapped from one, or written into memory by
     /// a merge, [`Self::merged`]), validated as [`Self::open_with`] says.
     pub(super) fn from_map(
-        map: Arc<memmap2::Mmap>,
+        map: Arc<MappedFile>,
         ahead: impl FnOnce(Readahead),
     ) -> io::Result<Self> {
         let layout = Layout::parse(&map)?;
@@ -303,10 +304,10 @@ impl Index {
     /// newer. Checks the columns it announces fit in the file, but not their contents: that is
     /// [`Index::open`]'s job, for the one file actually used.
     pub fn read_header(path: &Path) -> io::Result<IndexHeader> {
-        let file = std::fs::File::open(path)?;
-        // SAFETY: Read-only mapping, as in `open`; only the header is read, and the mapping is gone
-        // before this returns.
-        let map = unsafe { memmap2::Mmap::map(&file)? };
+        let file = open_read_only_shared(path)?;
+        // SAFETY: Read-only mapping, as in `open`; `file` stays open with `FILE_SHARE_READ`
+        // until `map` is dropped before this returns.
+        let map = unsafe { MappedFile::from_file(file)? };
         let layout = Layout::parse(&map)?;
         let rules = layout
             .extensions_of(&map)
@@ -342,7 +343,21 @@ pub struct IndexHeader {
 
 /// A mapped index file that can be read into memory ahead of use ([`Index::open_with`]). Keeps
 /// the mapping alive while it exists.
-pub struct Readahead(Arc<memmap2::Mmap>);
+pub struct Readahead(Arc<MappedFile>);
+
+/// Opens `path` read-only, restricting sharing on Windows to `FILE_SHARE_READ` (`1`) so external
+/// processes cannot modify, truncate, or delete a memory-mapped index file underneath us.
+fn open_read_only_shared(path: &Path) -> io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // FILE_SHARE_READ = 0x1 (excludes FILE_SHARE_WRITE and FILE_SHARE_DELETE).
+        opts.share_mode(1);
+    }
+    opts.open(path)
+}
 
 impl Readahead {
     /// Asks Windows to read the whole file into memory with a few large reads
