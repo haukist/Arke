@@ -86,7 +86,12 @@ pub(crate) fn parse(args: &[String]) -> Option<Job> {
     let bytes = folder.as_bytes();
     let on_a_drive =
         bytes.len() > 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
-    if !on_a_drive || folder.contains('"') || arke_core::path::parent(path).is_none() {
+    let has_dot_segments = folder.split(['\\', '/']).any(|s| s == "." || s == "..");
+    if !on_a_drive
+        || has_dot_segments
+        || folder.contains('"')
+        || arke_core::path::parent(path).is_none()
+    {
         return None;
     }
     Some(Job {
@@ -95,15 +100,16 @@ pub(crate) fn parse(args: &[String]) -> Option<Job> {
     })
 }
 
-/// Does `job` (in the elevated run): refuses Windows' own folders, then grants. The exit code.
+/// Does `job` (in the elevated run): refuses reparse points and Windows' own folders atomically on
+/// the same open handle, then grants. The exit code.
 fn perform(job: &Job) -> u8 {
-    if folder_access::protection(&job.folder).is_some() {
-        return PROTECTED;
-    }
-    match folder_access::grant(&job.folder, &job.sid) {
+    match folder_access::grant_if_unprotected(&job.folder, &job.sid) {
         Ok(()) => DONE,
-        Err(ACCESS_DENIED) => PROTECTED,
-        Err(_) => FAILED,
+        Err(
+            folder_access::GrantError::Protected(_)
+            | folder_access::GrantError::Failed(ACCESS_DENIED),
+        ) => PROTECTED,
+        Err(folder_access::GrantError::Failed(_)) => FAILED,
     }
 }
 
@@ -206,6 +212,8 @@ mod tests {
             &["arke.exe", ARG, SID, r"\\server\share\x"][..],
             &["arke.exe", ARG, SID, r"\\?\C:\x"][..],
             &["arke.exe", ARG, SID, r#"C:\x" --y ""#][..],
+            &["arke.exe", ARG, SID, r"C:\foo\..\$Recycle.Bin"][..],
+            &["arke.exe", ARG, SID, r"C:\foo\.\bar"][..],
             &["arke.exe", ARG, SID, ""][..],
         ] {
             assert_eq!(parse(&args(list)), None, "{list:?}");

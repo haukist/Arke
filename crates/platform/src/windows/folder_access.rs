@@ -15,9 +15,9 @@
 //! account access: Read and Execute on Windows Vista and Server 2008, Full Control on every later
 //! version.
 //!
-//! [`grant`] does the same: one explicit allow entry for the user's SID with `FILE_ALL_ACCESS`
+//! [`grant_if_unprotected`] does the same: one explicit allow entry for the user's SID with `FILE_ALL_ACCESS`
 //! (Full control), inherited by subfolders and files (`CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE`),
-//! merged into the folder's own entries. `SetNamedSecurityInfoW` passes it on to everything inside
+//! merged into the folder's own entries. `SetSecurityInfo` passes it on to everything inside
 //! that inherits from the folder; an item below that doesn't inherit keeps its own permissions, as
 //! it does after File Explorer's Continue. It runs in an elevated copy of Arke (the app's
 //! `folder_continue.rs`), never in Arke itself.
@@ -40,15 +40,18 @@
 //!
 //! The checks only run once a folder failed to list (the error path), on a background thread.
 
-use std::ffi::{OsStr, c_void};
-use std::path::{Component, Path};
+use std::ffi::{OsStr, OsString, c_void};
+use std::os::windows::ffi::OsStringExt as _;
+use std::path::{Component, Path, PathBuf};
 
 use arke_core::wide;
-use windows::Win32::Foundation::{HLOCAL, LocalFree};
+use windows::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_DIRECTORY, ERROR_INVALID_OWNER, HANDLE, HLOCAL, LocalFree,
+};
 use windows::Win32::Security::Authorization::{
     ConvertStringSidToSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW,
-    NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID,
-    TRUSTEE_IS_USER, TRUSTEE_W,
+    GetSecurityInfo, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW,
+    SetSecurityInfo, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
 };
 use windows::Win32::Security::{
     ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorControl, OWNER_SECURITY_INFORMATION,
@@ -56,11 +59,15 @@ use windows::Win32::Security::{
     SUB_CONTAINERS_AND_OBJECTS_INHERIT, UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
 use windows::Win32::Storage::FileSystem::{
-    FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ALL_ACCESS, FILE_ATTRIBUTE_HIDDEN,
-    FILE_ATTRIBUTE_SYSTEM, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, GetFileAttributesW,
-    INVALID_FILE_ATTRIBUTES, SYNCHRONIZE,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ALL_ACCESS,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_ATTRIBUTE_SYSTEM, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_NAME_OPENED, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, GETFINALPATHNAMEBYHANDLE_FLAGS, GetFileAttributesW,
+    GetFileInformationByHandle, GetFinalPathNameByHandleW, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
+    READ_CONTROL, SYNCHRONIZE, VOLUME_NAME_DOS, WRITE_DAC,
 };
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{Owned, PCWSTR, PWSTR};
 
 /// `NT SERVICE\TrustedInstaller`, the account Windows' servicing (Windows Modules Installer)
 /// owns its files as.
@@ -110,11 +117,25 @@ pub enum Why {
     /// A place Windows keeps for itself at a drive's root (`System Volume Information`,
     /// `$Recycle.Bin`, `WindowsApps`).
     SystemPlace,
+    /// A reparse point (junction or symlink), which could redirect an elevated ACL change onto a
+    /// protected system folder.
+    ReparsePoint,
+}
+
+/// Outcome of [`grant_if_unprotected`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrantError {
+    /// Refused because the folder is protected or is a reparse point.
+    Protected(Why),
+    /// A Win32 call failed with this error code.
+    Failed(u32),
 }
 
 /// What is known of a folder, for [`Facts::why`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Facts {
+    /// Target itself is a reparse point (junction or symlink).
+    reparse_point: bool,
     /// Hidden and System are both set.
     hidden_system: bool,
     /// TrustedInstaller owns it (`false` when the owner couldn't be read).
@@ -126,7 +147,9 @@ struct Facts {
 impl Facts {
     /// Why the folder is Windows' own, if it is.
     const fn why(self) -> Option<Why> {
-        if self.hidden_system {
+        if self.reparse_point {
+            Some(Why::ReparsePoint)
+        } else if self.hidden_system {
             Some(Why::HiddenSystem)
         } else if self.trusted_installer {
             Some(Why::TrustedInstaller)
@@ -153,22 +176,25 @@ pub fn check(path: &Path) -> Access {
 /// anything.
 pub fn protection(path: &Path) -> Option<Why> {
     let long = arke_core::path::verbatim(path);
+    let attrs = file_attributes(&long);
+    let reparse_point = attrs.is_some_and(|a| a & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0);
+    let both = (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM).0;
+    let hidden_system = attrs.is_some_and(|a| a & both == both);
     Facts {
-        hidden_system: hidden_and_system(&long),
+        reparse_point,
+        hidden_system,
         trusted_installer: owned_by_trusted_installer(&long),
         place: system_place(path),
     }
     .why()
 }
 
-/// Whether `path` has both the Hidden and the System attribute. Read from the folder above's
-/// permission to list it when the folder's own refuses; `false` when they can't be read.
-fn hidden_and_system(path: &Path) -> bool {
+/// File attributes of `path` (or `None` when unreadable).
+fn file_attributes(path: &Path) -> Option<u32> {
     let name = wide(path.as_os_str());
     // SAFETY: a NUL-terminated path that outlives the call.
     let attrs = unsafe { GetFileAttributesW(PCWSTR(name.as_ptr())) };
-    let both = (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM).0;
-    attrs != INVALID_FILE_ATTRIBUTES && attrs & both == both
+    (attrs != INVALID_FILE_ATTRIBUTES).then_some(attrs)
 }
 
 /// Memory a system call allocated with `LocalAlloc`, freed once when dropped.
@@ -218,13 +244,16 @@ fn system_place(path: &Path) -> Option<Why> {
     fn is(name: &OsStr, text: &str) -> bool {
         name.eq_ignore_ascii_case(text)
     }
-    let names: Vec<&OsStr> = path
-        .components()
-        .filter_map(|part| match part {
-            Component::Normal(name) => Some(name),
-            _ => None,
-        })
-        .collect();
+    let mut names: Vec<&OsStr> = Vec::new();
+    for part in path.components() {
+        match part {
+            Component::Normal(name) => names.push(name),
+            Component::ParentDir => {
+                names.pop();
+            }
+            _ => {}
+        }
+    }
     let kept = match names.as_slice() {
         [programs, apps, ..]
             if (is(programs, "Program Files") || is(programs, "Program Files (x86)"))
@@ -242,46 +271,259 @@ fn system_place(path: &Path) -> Option<Why> {
     kept.then_some(Why::SystemPlace)
 }
 
-/// Adds an allow entry for the account `sid` (string form) to `path`'s permissions, as File
-/// Explorer's Continue does (see the module's notes): Full control, inherited by its subfolders
-/// and files. Merged with what is there (an entry for the account already there gains the
-/// rights); whether the folder inherits from the one above stays as it was. Needs permission to
-/// change the folder's permissions: the elevated run's, or the owner's. Returns the Win32 error
-/// code of what failed.
-pub fn grant(path: &Path, sid: &str) -> Result<(), u32> {
+/// Reads the canonical DOS path of an open directory `handle`.
+fn final_path_of(handle: HANDLE) -> Result<PathBuf, u32> {
+    let query = |name_flag: GETFINALPATHNAMEBYHANDLE_FLAGS| -> Result<PathBuf, u32> {
+        let flags = GETFINALPATHNAMEBYHANDLE_FLAGS(name_flag.0 | VOLUME_NAME_DOS.0);
+        // SAFETY: `handle` is valid; zero-length probe asks for the required buffer length.
+        let needed = unsafe { GetFinalPathNameByHandleW(handle, &mut [], flags) };
+        if needed == 0 || needed > 32_768 {
+            return Err(win32_code(&windows::core::Error::from_thread()));
+        }
+        let mut buf = vec![0u16; needed as usize];
+        // SAFETY: `buf` has space for `needed` UTF-16 units including the NUL terminator.
+        let written = unsafe { GetFinalPathNameByHandleW(handle, &mut buf, flags) };
+        if written == 0 || (written as usize) >= buf.len() {
+            return Err(win32_code(&windows::core::Error::from_thread()));
+        }
+        Ok(PathBuf::from(OsString::from_wide(&buf[..written as usize])))
+    };
+    query(FILE_NAME_NORMALIZED).or_else(|_| query(FILE_NAME_OPENED))
+}
+
+/// Whether `path` or any of its ancestor directories is a reparse point (junction or symlink).
+/// Uses `GetFileAttributesW`, which reads from the parent directory entry and works even when a
+/// folder's own DACL denies `FILE_READ_ATTRIBUTES`.
+fn has_reparse_point_in_chain(path: &Path) -> bool {
+    let mut cur = Some(path);
+    while let Some(dir) = cur {
+        // Stop at the drive root (e.g. `\\?\C:\`), whose parent is None.
+        if dir.parent().is_none() {
+            break;
+        }
+        if file_attributes(dir).is_some_and(|a| a & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0) {
+            return true;
+        }
+        cur = dir.parent();
+    }
+    false
+}
+
+/// Target verified as neither a reparse point nor a protected Windows folder.
+struct CheckedTarget {
+    handle: Option<Owned<HANDLE>>,
+    resolved_path: PathBuf,
+    long: PathBuf,
+}
+
+/// Opens `path` (when permitted) without following a trailing reparse point and verifies that it
+/// is an ordinary directory that is neither a reparse point, Hidden+System, nor a protected
+/// system place.
+fn open_checked_target(path: &Path) -> Result<CheckedTarget, GrantError> {
+    if let Some(why) = system_place(path) {
+        return Err(GrantError::Protected(why));
+    }
     let long = arke_core::path::verbatim(path);
+    if has_reparse_point_in_chain(&long) {
+        return Err(GrantError::Protected(Why::ReparsePoint));
+    }
     let name = wide(long.as_os_str());
+    // Omit FILE_SHARE_DELETE so the directory cannot be renamed or replaced while open.
+    // `CreateFileW` implicitly adds `FILE_READ_ATTRIBUTES | SYNCHRONIZE` to any non-zero access
+    // mask, which fails with `ERROR_ACCESS_DENIED` on an empty-DACL folder where the owner holds
+    // only implicit `READ_CONTROL | WRITE_DAC`. When that happens, fall back to verifying via
+    // parent-directory attributes + `GetNamedSecurityInfoW` (which uses `NtOpenFile` directly).
+    // SAFETY: `name` is NUL-terminated and outlives the call.
+    let handle = match unsafe {
+        CreateFileW(
+            PCWSTR(name.as_ptr()),
+            (READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES).0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    } {
+        Ok(h) => {
+            // SAFETY: CreateFileW returned a newly owned handle.
+            Some(unsafe { Owned::new(h) })
+        }
+        Err(err) if win32_code(&err) == ERROR_ACCESS_DENIED.0 => None,
+        Err(err) => return Err(GrantError::Failed(win32_code(&err))),
+    };
+
+    let (resolved_path, attrs) = if let Some(handle) = &handle {
+        // Resolve the kernel canonical path of the opened handle to catch ancestor junctions
+        // pointing into protected system locations or network shares (`\\?\UNC\...`).
+        let final_path = final_path_of(**handle).map_err(GrantError::Failed)?;
+        if arke_core::path::is_remote_path(&final_path) {
+            return Err(GrantError::Protected(Why::SystemPlace));
+        }
+        if let Some(why) = system_place(&final_path) {
+            return Err(GrantError::Protected(why));
+        }
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: `handle` is valid and `info` is a valid out struct.
+        unsafe { GetFileInformationByHandle(**handle, &raw mut info) }
+            .map_err(|e| GrantError::Failed(win32_code(&e)))?;
+        (final_path, info.dwFileAttributes)
+    } else {
+        if has_reparse_point_in_chain(&long) {
+            return Err(GrantError::Protected(Why::ReparsePoint));
+        }
+        let attrs = file_attributes(&long)
+            .ok_or_else(|| GrantError::Failed(win32_code(&windows::core::Error::from_thread())))?;
+        (long.clone(), attrs)
+    };
+    if attrs & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Err(GrantError::Protected(Why::ReparsePoint));
+    }
+    if attrs & FILE_ATTRIBUTE_DIRECTORY.0 == 0 {
+        return Err(GrantError::Failed(ERROR_DIRECTORY.0));
+    }
+    let both = (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM).0;
+    if attrs & both == both {
+        return Err(GrantError::Protected(Why::HiddenSystem));
+    }
+    Ok(CheckedTarget {
+        handle,
+        resolved_path,
+        long,
+    })
+}
+
+/// Applies `merged` as the DACL of `target` (preserving its `keep` inheritance bit).
+fn write_dacl(
+    target: &CheckedTarget,
+    keep: windows::Win32::Security::OBJECT_SECURITY_INFORMATION,
+    merged: *const ACL,
+) -> Result<(), GrantError> {
+    if let Some(handle) = &target.handle {
+        // SAFETY: `handle` has WRITE_DAC and `merged` lives for the call.
+        let written = unsafe {
+            SetSecurityInfo(
+                **handle,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | keep,
+                None,
+                None,
+                Some(merged),
+                None,
+            )
+        };
+        if written.is_err() {
+            if written == ERROR_ACCESS_DENIED {
+                let final_wide = wide(target.resolved_path.as_os_str());
+                // SAFETY: `final_wide` is NUL-terminated and `merged` lives for the call.
+                let named = unsafe {
+                    SetNamedSecurityInfoW(
+                        PCWSTR(final_wide.as_ptr()),
+                        SE_FILE_OBJECT,
+                        DACL_SECURITY_INFORMATION | keep,
+                        None,
+                        None,
+                        Some(merged),
+                        None,
+                    )
+                };
+                if named.is_err() {
+                    return Err(GrantError::Failed(named.0));
+                }
+            } else {
+                return Err(GrantError::Failed(written.0));
+            }
+        }
+        return Ok(());
+    }
+    // Re-check for any newly planted reparse point right before writing on the empty-DACL
+    // fallback path.
+    if has_reparse_point_in_chain(&target.long) {
+        return Err(GrantError::Protected(Why::ReparsePoint));
+    }
+    let name = wide(target.long.as_os_str());
+    // SAFETY: `name` is NUL-terminated and `merged` lives for the call.
+    let written = unsafe {
+        SetNamedSecurityInfoW(
+            PCWSTR(name.as_ptr()),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | keep,
+            None,
+            None,
+            Some(merged),
+            None,
+        )
+    };
+    if written.is_err() {
+        return Err(GrantError::Failed(written.0));
+    }
+    Ok(())
+}
+
+/// Verifies `path` is not a reparse point or protected Windows folder and grants `sid` inherited
+/// Full Control on the same open handle, preventing junction/symlink and path-swap TOCTOU
+/// bypasses.
+pub fn grant_if_unprotected(path: &Path, sid: &str) -> Result<(), GrantError> {
+    let target = open_checked_target(path)?;
+
     let sid_text = wide(sid);
     let mut user = PSID::default();
     // SAFETY: a NUL-terminated string; `user` is a valid out pointer.
     unsafe { ConvertStringSidToSidW(PCWSTR(sid_text.as_ptr()), &raw mut user) }
-        .map_err(|e| win32_code(&e))?;
+        .map_err(|e| GrantError::Failed(win32_code(&e)))?;
     let _user = Local(user.0);
+
+    let mut owner = PSID::default();
     let mut dacl: *mut ACL = std::ptr::null_mut();
     let mut descriptor = PSECURITY_DESCRIPTOR::default();
-    // SAFETY: a NUL-terminated path; the list and descriptor are valid out pointers.
-    let read = unsafe {
-        GetNamedSecurityInfoW(
-            PCWSTR(name.as_ptr()),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            None,
-            None,
-            Some(&raw mut dacl),
-            None,
-            &raw mut descriptor,
-        )
+    let read = if let Some(handle) = &target.handle {
+        // SAFETY: `handle` has READ_CONTROL; owner, dacl, and descriptor are valid out pointers.
+        unsafe {
+            GetSecurityInfo(
+                **handle,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                Some(&raw mut owner),
+                None,
+                Some(&raw mut dacl),
+                None,
+                Some(&raw mut descriptor),
+            )
+        }
+    } else {
+        let name = wide(target.long.as_os_str());
+        // SAFETY: `name` is NUL-terminated; owner, dacl, and descriptor are valid out pointers.
+        unsafe {
+            GetNamedSecurityInfoW(
+                PCWSTR(name.as_ptr()),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                Some(&raw mut owner),
+                None,
+                Some(&raw mut dacl),
+                None,
+                &raw mut descriptor,
+            )
+        }
     };
     if read.is_err() {
-        return Err(read.0);
+        return Err(GrantError::Failed(read.0));
     }
-    // The list points into the descriptor, which lives until the end of this function.
+    // `owner` and `dacl` point into `descriptor`, which lives until the end of this function.
     let _descriptor = Local(descriptor.0);
+    if owner.is_invalid() {
+        return Err(GrantError::Failed(ERROR_INVALID_OWNER.0));
+    }
+    if super::elevation::sid_text(owner).is_some_and(|s| s == TRUSTED_INSTALLER) {
+        return Err(GrantError::Protected(Why::TrustedInstaller));
+    }
+
     let mut control = 0u16;
     let mut revision = 0u32;
-    // SAFETY: the descriptor the call above returned; both out pointers are valid.
+    // SAFETY: `descriptor` came from GetSecurityInfo/GetNamedSecurityInfoW above; both out
+    // pointers are valid.
     unsafe { GetSecurityDescriptorControl(descriptor, &raw mut control, &raw mut revision) }
-        .map_err(|e| win32_code(&e))?;
+        .map_err(|e| GrantError::Failed(win32_code(&e)))?;
     let entry = EXPLICIT_ACCESS_W {
         grfAccessPermissions: FILE_ALL_ACCESS.0,
         grfAccessMode: GRANT_ACCESS,
@@ -306,7 +548,7 @@ pub fn grant(path: &Path, sid: &str) -> Result<(), u32> {
         )
     };
     if built.is_err() {
-        return Err(built.0);
+        return Err(GrantError::Failed(built.0));
     }
     let _merged = Local(merged.cast());
     // Say whether it inherits from the folder above, as it did.
@@ -315,22 +557,7 @@ pub fn grant(path: &Path, sid: &str) -> Result<(), u32> {
     } else {
         UNPROTECTED_DACL_SECURITY_INFORMATION
     };
-    // SAFETY: a NUL-terminated path and the list built above, alive for the call.
-    let written = unsafe {
-        SetNamedSecurityInfoW(
-            PCWSTR(name.as_ptr()),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION | keep,
-            None,
-            None,
-            Some(merged.cast_const()),
-            None,
-        )
-    };
-    if written.is_err() {
-        return Err(written.0);
-    }
-    Ok(())
+    write_dacl(&target, keep, merged.cast_const())
 }
 
 /// The Win32 error code inside `err`'s HRESULT (`0x8007xxxx`), or the HRESULT's bits.
@@ -377,11 +604,17 @@ mod tests {
         let any = Facts::default();
         assert_eq!(any.why(), None);
         let hidden = Facts {
+            reparse_point: false,
             hidden_system: true,
             trusted_installer: true,
             place: Some(Why::SystemPlace),
         };
         assert_eq!(hidden.why(), Some(Why::HiddenSystem));
+        let reparse = Facts {
+            reparse_point: true,
+            ..any
+        };
+        assert_eq!(reparse.why(), Some(Why::ReparsePoint));
         let servicing = Facts {
             trusted_installer: true,
             place: Some(Why::SystemPlace),
@@ -407,6 +640,8 @@ mod tests {
             r"C:\Program Files (x86)\WindowsApps\Some.App_1.0_x64",
             r"D:\WindowsApps",
             r"\\?\C:\Program Files\WindowsApps",
+            r"C:\foo\..\$Recycle.Bin",
+            r"C:\foo\..\Program Files\WindowsApps",
         ] {
             assert_eq!(place(path), Some(Why::SystemPlace), "{path}");
         }
@@ -472,7 +707,7 @@ mod tests {
     impl Drop for Locked {
         fn drop(&mut self) {
             if let Some(sid) = super::super::elevation::user_sid() {
-                let _ = grant(&self.0, &sid);
+                let _ = grant_if_unprotected(&self.0, &sid);
             }
             let _ = std::fs::remove_dir_all(&self.0);
         }
@@ -488,7 +723,7 @@ mod tests {
         assert_eq!(check(&locked.0), Access::Grantable);
         let sid = super::super::elevation::user_sid().unwrap();
         assert!(sid.starts_with("S-1-"), "{sid}");
-        assert_eq!(grant(&locked.0, &sid), Ok(()));
+        assert_eq!(grant_if_unprotected(&locked.0, &sid), Ok(()));
         assert_eq!(check(&locked.0), Access::NotDenied);
         let names: Vec<_> = std::fs::read_dir(&locked.0)
             .unwrap()
@@ -497,6 +732,56 @@ mod tests {
         assert_eq!(names, ["inside.txt"]);
         // Inherited by what is inside.
         assert_eq!(std::fs::read(locked.0.join("inside.txt")).unwrap(), b"x");
+    }
+
+    /// A folder marked Hidden+System is refused atomically by both `protection` and
+    /// `grant_if_unprotected`.
+    #[test]
+    fn hidden_and_system_folder_is_refused() {
+        use windows::Win32::Storage::FileSystem::SetFileAttributesW;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("secret");
+        std::fs::create_dir(&target).unwrap();
+        let w = wide(target.as_os_str());
+        // SAFETY: `w` is NUL-terminated and outlives the call.
+        unsafe {
+            SetFileAttributesW(
+                PCWSTR(w.as_ptr()),
+                FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM,
+            )
+        }
+        .unwrap();
+        let sid = super::super::elevation::user_sid().unwrap();
+        assert_eq!(protection(&target), Some(Why::HiddenSystem));
+        assert_eq!(
+            grant_if_unprotected(&target, &sid),
+            Err(GrantError::Protected(Why::HiddenSystem))
+        );
+    }
+
+    /// A directory junction is refused as a reparse point so it cannot redirect an elevated ACL
+    /// grant onto a protected system folder.
+    #[test]
+    fn junction_is_refused_as_reparse_point() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        let link = dir.path().join("link");
+        std::fs::create_dir(&real).unwrap();
+        let system = std::env::var_os("SystemRoot")
+            .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+        let status = std::process::Command::new(system.join(r"System32\cmd.exe"))
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&real)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed");
+        let sid = super::super::elevation::user_sid().unwrap();
+        assert_eq!(protection(&link), Some(Why::ReparsePoint));
+        assert_eq!(
+            grant_if_unprotected(&link, &sid),
+            Err(GrantError::Protected(Why::ReparsePoint))
+        );
     }
 
     /// A folder that lists, or isn't there, isn't refused.
@@ -514,7 +799,7 @@ mod tests {
     fn a_bad_sid_changes_nothing() {
         let dir = std::env::temp_dir().join(format!("arke-folder-sid-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        assert!(grant(&dir, "not a sid").is_err());
+        assert!(grant_if_unprotected(&dir, "not a sid").is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
