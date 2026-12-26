@@ -319,6 +319,18 @@ pub enum NetworkHint {
     Drive(char),
 }
 
+/// Whether `path` names a network share (UNC, `//server/share`, `\\?\UNC\...`, `\??\UNC\...`),
+/// a `GLOBALROOT` device path, or a URI (`http://`, `https://`, `file://`, ...), so zero-click
+/// icon/preview lookups refuse to touch it. String work only.
+pub fn is_remote_path(path: &Path) -> bool {
+    if matches!(network_hint(path), NetworkHint::Network) {
+        return true;
+    }
+    let text = path.to_string_lossy();
+    let lower = text.to_ascii_lowercase().replace('/', r"\");
+    lower.starts_with(r"\??\unc\") || lower.starts_with(r"\\?\globalroot\") || text.contains("://")
+}
+
 /// What the text of `path` says about the network, for every way Windows spells a location (a
 /// drive, a share, with either slash, plain or `\\?\`). The one place that reads it, so that the
 /// places that ask which drive is a network one all agree. String work only.

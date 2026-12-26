@@ -86,6 +86,7 @@ mod path_bar;
 mod path_edit;
 pub(crate) mod photos;
 mod preview;
+pub(crate) use preview::svg_is_self_contained;
 mod program_marks;
 mod reads;
 mod refresh_flash;

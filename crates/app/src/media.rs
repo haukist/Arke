@@ -1097,6 +1097,9 @@ fn folder_look(
             .map(FolderLook::Known);
     };
     let file = crate::localized::icon_file(dir, &spec.file, expand);
+    if arke_core::path::is_remote_path(&file) {
+        return None;
+    }
     if crate::localized::is_windows_default(&file, spec.index, &windows) {
         let known = crate::localized::known_by_icon(&file, spec.index);
         // With the system's icons, one Arke has none for (Contacts, Saved Games) is read too.
@@ -1109,11 +1112,11 @@ fn folder_look(
         .or_else(|| {
             // Some tools write the file as `@name.ico`.
             let bare = spec.file.strip_prefix('@')?;
-            shell.icon_resource(
-                &crate::localized::icon_file(dir, bare, expand),
-                spec.index,
-                px,
-            )
+            let bare_file = crate::localized::icon_file(dir, bare, expand);
+            if arke_core::path::is_remote_path(&bare_file) {
+                return None;
+            }
+            shell.icon_resource(&bare_file, spec.index, px)
         })
         .map(FolderLook::Icon)
 }
@@ -1141,6 +1144,9 @@ fn url_look(
     let spec = arke_core::url_shortcut::icon_of(&bytes, &|b| shell.decode_ansi(b))?;
     let dir = path.parent()?;
     let file = crate::localized::icon_file(dir, &spec.file, |text| shell.expand_env(text));
+    if arke_core::path::is_remote_path(&file) {
+        return None;
+    }
     let icon = shell.icon_resource(&file, spec.index, px);
     if icon.is_none() && URL_ICONS_LOGGED.first("unusable") {
         log::info!(
@@ -1412,6 +1418,17 @@ pub(crate) fn render_svg_thumbnail(
     bytes: &[u8],
     px: u32,
 ) -> Option<Thumbnail> {
+    if !crate::explorer::svg_is_self_contained(bytes) {
+        return None;
+    }
+    render_checked_svg_thumbnail(renderer, bytes, px)
+}
+
+fn render_checked_svg_thumbnail(
+    renderer: &SvgRenderer,
+    bytes: &[u8],
+    px: u32,
+) -> Option<Thumbnail> {
     let side = i32::try_from(px).ok()?;
     let svg = renderer.parse_svg(bytes).ok()?;
     let mut image = renderer
@@ -1673,7 +1690,12 @@ impl MediaStore {
                         // An SVG is drawn as vectors at the size asked for, in this same thread.
                         None if is_svg_extension(&ext) => {
                             let bytes = fs.read(&key.path, MAX_THUMBNAIL_SOURCE).ok()?;
-                            let thumb = render_svg_thumbnail(&svg_renderer, &bytes, key.px.max(1));
+                            if !crate::explorer::svg_is_self_contained(&bytes) {
+                                // Do not hand rejected SVGs to Windows thumbnail handlers either.
+                                return None;
+                            }
+                            let thumb =
+                                render_checked_svg_thumbnail(&svg_renderer, &bytes, key.px.max(1));
                             if thumb.is_none() {
                                 // Not one the renderer can draw: asked of Windows from now on.
                                 remember(&mut ASK_WINDOWS.lock(), key);
@@ -3419,5 +3441,27 @@ mod shell_fallback_tests {
     fn an_archive_waits_for_a_registered_provider() {
         // No lookup has answered yet in a test, so no provider is known.
         assert_eq!(route("comic.zip", 1000, 0, true), None);
+    }
+
+    #[test]
+    fn remote_icon_paths_are_rejected() {
+        for bad in [
+            r"\\attacker\share\icon.ico",
+            "//attacker/share/icon.ico",
+            r"\\?\UNC\attacker\share\icon.ico",
+            r"\??\UNC\attacker\share\icon.ico",
+            r"\\?\GLOBALROOT\Device\Mup\attacker\share\icon.ico",
+            "https://attacker.example/icon.ico",
+            "file://attacker/share/icon.ico",
+        ] {
+            assert!(arke_core::path::is_remote_path(Path::new(bad)), "{bad}");
+        }
+        for good in [
+            r"C:\Windows\System32\shell32.dll",
+            r"D:\icons\team.ico",
+            r"\\?\C:\icons\team.ico",
+        ] {
+            assert!(!arke_core::path::is_remote_path(Path::new(good)), "{good}");
+        }
     }
 }

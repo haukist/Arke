@@ -234,10 +234,17 @@ pub(super) const SVG_PROBE_SIDE: u32 = 512;
 /// nothing in a preview is worth that.
 pub(super) const SVG_MAX_TAGS: usize = 150_000;
 
-/// Whether an SVG is fine to hand to the renderer: not absurdly complex, and with no `<image>` or
-/// `<feImage>` pointing anywhere but inside the file (`data:` or `#id`). The renderer would read
-/// any other `href` as a local file path, so a downloaded SVG could show another file's picture.
-pub(super) fn svg_is_self_contained(bytes: &[u8]) -> bool {
+/// Whether an SVG is fine to hand to the renderer: not absurdly complex, no CDATA or processing
+/// instructions that could confuse tag scanning, and no `href` / `xlink:href` on any element other
+/// than `<a>` pointing outside the file (`data:` or `#id`). The renderer would read any other
+/// `href` as a local file or UNC path, so a downloaded SVG could disclose NTLM credentials or
+/// embed another file's picture.
+pub(crate) fn svg_is_self_contained(bytes: &[u8]) -> bool {
+    if find_ascii_ci(bytes, b"<![CDATA[").is_some()
+        || find_ascii_ci(bytes, b"<?xml-stylesheet").is_some()
+    {
+        return false;
+    }
     let mut tags = 0;
     let mut at = 0;
     while let Some(found) = bytes[at..].iter().position(|&b| b == b'<') {
@@ -245,6 +252,10 @@ pub(super) fn svg_is_self_contained(bytes: &[u8]) -> bool {
         tags += 1;
         if tags > SVG_MAX_TAGS {
             return false;
+        }
+        // Skip closing tags and XML comments/declarations (`</g>`, `<!--...-->`, `<?xml ...?>`).
+        if matches!(bytes.get(at), Some(b'/' | b'!' | b'?')) {
+            continue;
         }
         // The tag's name after any namespace prefix (`<svg:image`).
         let name_len = bytes[at..]
@@ -256,7 +267,9 @@ pub(super) fn svg_is_self_contained(bytes: &[u8]) -> bool {
             .iter()
             .rposition(|&b| b == b':')
             .map_or(name, |colon| &name[colon + 1..]);
-        if !(local == b"image" || local == b"feImage") {
+        // Only `<a href="...">` is a passive hyperlink; every other element's `href` (image,
+        // feImage, use, pattern, mask, filter, tref, ...) must stay inside the file.
+        if local.eq_ignore_ascii_case(b"a") {
             continue;
         }
         let rest = &bytes[at..];
@@ -277,29 +290,69 @@ pub(super) fn svg_is_self_contained(bytes: &[u8]) -> bool {
                 _ => false,
             })
             .unwrap_or(rest.len());
-        let tag = &rest[..end];
-        let mut from = 0;
-        while let Some(h) = find(&tag[from..], b"href") {
-            let value = tag[from + h + 4..]
-                .iter()
-                .skip_while(|b| b.is_ascii_whitespace())
-                .skip(1) // `=`
-                .skip_while(|b| b.is_ascii_whitespace())
-                .skip(1) // the opening quote
-                .copied()
-                .take(5)
-                .collect::<Vec<u8>>();
-            if !(value.starts_with(b"#") || value.eq_ignore_ascii_case(b"data:")) {
-                return false;
-            }
-            from += h + 4;
+        if quote.is_some() {
+            // Unclosed attribute quote inside a tag: fail closed.
+            return false;
+        }
+        if !tag_hrefs_are_internal(&rest[..end]) {
+            return false;
         }
     }
     true
 }
 
-pub(super) fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
+/// Checks every `href` (including `xlink:href`) attribute in a single opening tag slice.
+fn tag_hrefs_are_internal(tag: &[u8]) -> bool {
+    let mut from = 0;
+    while let Some(h) = find_ascii_ci(&tag[from..], b"href") {
+        let abs = from + h;
+        let before_ok = abs == 0
+            || matches!(
+                tag[abs - 1],
+                b' ' | b'\t' | b'\r' | b'\n' | b':' | b'"' | b'\''
+            );
+        from = abs + 4;
+        if !before_ok {
+            continue;
+        }
+        let after = &tag[from..];
+        let Some(eq_pos) = after.iter().position(|b| !b.is_ascii_whitespace()) else {
+            continue;
+        };
+        if after[eq_pos] != b'=' {
+            continue;
+        }
+        let after_eq = &after[eq_pos + 1..];
+        let Some(q_pos) = after_eq.iter().position(|b| !b.is_ascii_whitespace()) else {
+            return false;
+        };
+        let q = after_eq[q_pos];
+        if q != b'"' && q != b'\'' {
+            return false;
+        }
+        let val_start = &after_eq[q_pos + 1..];
+        // Unclosed quote: fail closed instead of inspecting the rest of the tag.
+        let Some(val_end) = val_start.iter().position(|&b| b == q) else {
+            return false;
+        };
+        let raw_val = &val_start[..val_end];
+        // Refuse XML entities (e.g. `&#x5c;`) so they cannot hide an external path.
+        if raw_val.contains(&b'&') {
+            return false;
+        }
+        let is_fragment = raw_val.starts_with(b"#");
+        let is_data = raw_val.len() >= 5 && raw_val[..5].eq_ignore_ascii_case(b"data:");
+        if !(is_fragment || is_data) {
+            return false;
+        }
+    }
+    true
+}
+
+fn find_ascii_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|w| w.eq_ignore_ascii_case(needle))
 }
 
 /// The SVG at `path` (`size` bytes) parsed, if it is one the preview draws: not empty or too big,
@@ -1784,12 +1837,40 @@ mod svg_guard_tests {
         assert!(!ok(b"<svg><feImage href=\"..\\x.png\"/></svg>"));
         assert!(!ok(b"<svg><image id=\">\" href=\"x.png\"/></svg>"));
         assert!(!ok(b"<svg><image href=\"&h;\"/></svg>"));
+        assert!(!ok(
+            b"<svg><image HREF=\"\\\\attacker\\share\\x.png\"/></svg>"
+        ));
+        assert!(!ok(
+            b"<svg><IMAGE xlink:href=\"file:///C:/secret.png\"/></svg>"
+        ));
+        assert!(!ok(
+            b"<svg><use href=\"\\\\attacker\\share\\x.svg#a\"/></svg>"
+        ));
+        assert!(!ok(
+            b"<svg><image href=\"data:&#x69;mage/png;base64,AA\"/></svg>"
+        ));
+        assert!(!ok(
+            b"<svg><pattern href=\"\\\\attacker\\share\\p.svg#a\"/></svg>"
+        ));
+        assert!(!ok(b"<svg><image href=\"#unclosed</svg>"));
+        assert!(!ok(
+            b"<svg><image a=\"1\"href=\"\\\\attacker\\x.png\"/></svg>"
+        ));
+        assert!(!ok(b"<svg><![CDATA[<image href=\"x\"/>]]></svg>"));
+        assert!(!ok(b"<?xml-stylesheet href=\"//attacker/x.xsl\"?><svg/>"));
+        assert!(!ok(b"<svg><image href=\" #a\"/></svg>"));
+        assert!(!ok(
+            b"<svg><image href=\"#a\" xlink:href=\"\\\\attacker\\x.png\"/></svg>"
+        ));
+        assert!(ok(b"<svg><use href=\"#shape\"/></svg>"));
+        assert!(ok(b"<svg><image data-href=\"https://example.com\"/></svg>"));
         // A namespace prefix is the same tag.
         assert!(!ok(
             b"<svg xmlns:s=\"http://www.w3.org/2000/svg\"><s:image href=\"x.png\"/></svg>"
         ));
         assert!(!ok(b"<svg><svg:feImage href=\"x.png\"/></svg>"));
-        assert!(ok(b"<svg><imageset/><s:images href=\"x\"/></svg>"));
+        assert!(!ok(b"<svg><s:images href=\"x\"/></svg>"));
+        assert!(ok(b"<svg><imageset/><s:images href=\"#local\"/></svg>"));
     }
 
     #[test]

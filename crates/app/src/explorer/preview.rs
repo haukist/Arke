@@ -83,6 +83,7 @@ use crate::splitter::{DragEnd, Splitter};
 use crate::theme;
 // The Length and Bitrate columns read the way the preview's details do (`explorer/reads.rs`).
 pub(super) use load::media_details_of;
+pub(crate) use load::svg_is_self_contained;
 pub(super) use pane::preview_frame;
 pub(crate) use pane::{PreviewEvent, PreviewIcon, PreviewPane, PreviewProps, program_rows};
 pub(crate) use pdf_pane::RenderedPage;

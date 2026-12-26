@@ -71,9 +71,120 @@ pub fn is_fixed_disk(path: &Path) -> bool {
     drive_type_of(path) == Some(DRIVE_FIXED)
 }
 
+/// Whether a `.lnk` file itself, its icon location, or its target names a network/UNC path or
+/// URI (so we avoid invoking `IPersistFile::Load` or `IShellItemImageFactory::GetImage`, which
+/// would initiate an outbound SMB/NTLM connection). Fails closed on truncated expansion or when
+/// the link points to a remote shell item IDList.
+fn link_points_to_network(path: &Path) -> bool {
+    use windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW;
+    use windows::Win32::System::Com::{CoTaskMemFree, IPersistFile, STGM_READ};
+    use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
+    use windows::Win32::UI::Shell::{
+        IShellLinkW, SHGetNameFromIDList, SIGDN_DESKTOPABSOLUTEPARSING, SLGP_RAWPATH, ShellLink,
+    };
+
+    if arke_core::path::is_remote_path(path) {
+        return true;
+    }
+
+    let is_network = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let wide_raw = wide(trimmed);
+        let mut expanded = vec![0u16; 4096];
+        // SAFETY: wide_raw is NUL-terminated; expanded is writable for its length.
+        let len =
+            unsafe { ExpandEnvironmentStringsW(PCWSTR(wide_raw.as_ptr()), Some(&mut expanded)) };
+        if len == 0 || (len as usize) > expanded.len() {
+            // Fail closed if expansion failed or overflowed the buffer.
+            return true;
+        }
+        let text = String::from_utf16_lossy(&expanded[..(len as usize).saturating_sub(1)]);
+        arke_core::path::is_remote_path(Path::new(text.trim()))
+    };
+
+    // SAFETY: COM is initialized by file_icon; ShellLink is built in.
+    let Ok(link) =
+        (unsafe { CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER) })
+    else {
+        return true;
+    };
+    let Ok(file) = link.cast::<IPersistFile>() else {
+        return true;
+    };
+    let w = wide(path.as_os_str());
+    // SAFETY: valid object; w is NUL-terminated and outlives the call.
+    if unsafe { file.Load(PCWSTR(w.as_ptr()), STGM_READ) }.is_err() {
+        return true;
+    }
+    let mut icon_buf = [0u16; 1024];
+    let mut icon_index = 0i32;
+    // SAFETY: valid link; icon_buf and icon_index are valid out parameters.
+    if unsafe { link.GetIconLocation(&mut icon_buf, &raw mut icon_index) }.is_err() {
+        return true;
+    }
+    let icon_len = icon_buf
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(icon_buf.len());
+    if icon_len > 0 && is_network(&String::from_utf16_lossy(&icon_buf[..icon_len])) {
+        return true;
+    }
+    let mut target_buf = vec![0u16; 4096];
+    let mut data = WIN32_FIND_DATAW::default();
+    // SAFETY: valid link; target_buf and data are valid out parameters.
+    if unsafe {
+        link.GetPath(
+            &mut target_buf,
+            &raw mut data,
+            SLGP_RAWPATH.0.cast_unsigned(),
+        )
+    }
+    .is_ok()
+    {
+        let len = target_buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(target_buf.len());
+        if len > 0 && is_network(&String::from_utf16_lossy(&target_buf[..len])) {
+            return true;
+        }
+    }
+    // Always inspect the IDList as well (not only when GetPath is empty) in case the target path
+    // and IDList disagree.
+    // SAFETY: valid link; returned IDList is freed with CoTaskMemFree below.
+    let Ok(item) = (unsafe { link.GetIDList() }) else {
+        return false;
+    };
+    if item.is_null() {
+        return false;
+    }
+    // SAFETY: item came from GetIDList above and is non-null.
+    let name = unsafe { SHGetNameFromIDList(item, SIGDN_DESKTOPABSOLUTEPARSING) };
+    // SAFETY: item was allocated for this caller and is not used after this.
+    unsafe { CoTaskMemFree(Some(item.cast_const().cast())) };
+    let Ok(name) = name else {
+        return false;
+    };
+    // SAFETY: name is a NUL-terminated string allocated by SHGetNameFromIDList.
+    let text = unsafe { name.to_string() }.ok();
+    // SAFETY: name was allocated for this caller and is not used after this.
+    unsafe { CoTaskMemFree(Some(name.0.cast_const().cast())) };
+    text.is_some_and(|t| is_network(&t))
+}
+
 /// System icon for a file as straight-alpha RGBA. `None` means use the theme icon.
 pub fn file_icon(path: &Path, size: u32) -> Option<Thumbnail> {
     let _com = Com::init().ok()?;
+    if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+        && link_points_to_network(path)
+    {
+        return None;
+    }
     let w = wide(path.as_os_str());
     // SAFETY: COM is initialized on this thread; w is NUL-terminated and outlives the call.
     let factory: IShellItemImageFactory =

@@ -866,7 +866,13 @@ impl Explorer {
         let input = (self.typed_web_page(&text, cx).is_none())
             .then(|| split_input(&base, &expanded))
             .flatten();
-        let Some((dir, prefix)) = input else {
+        // Do not hit UNC/network shares automatically before the user submits the path.
+        let Some((dir, prefix)) = input.filter(|(dir, _)| {
+            !matches!(
+                arke_core::path::network_hint(dir),
+                arke_core::path::NetworkHint::Network
+            )
+        }) else {
             self.path_bar.suggest.offer_none();
             cx.notify();
             return;
