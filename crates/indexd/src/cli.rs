@@ -137,9 +137,8 @@ fn mft_probe(args: &[String]) -> ExitCode {
         };
     let read = started.elapsed();
     let privacy = changes::Privacy {
-        profiles: None,
-        mine: None,
         everything: true,
+        ..changes::Privacy::default()
     };
     let (mut items, mut dirs, mut bytes) = (0usize, 0usize, 0u64);
     crate::mft::listing(&mut table, &root, &privacy, |l| {
@@ -198,9 +197,8 @@ fn probe(args: &[String]) -> ExitCode {
     let mut count = 0usize;
     let mut resolve = changes::Cached::new(|frn| lent.with(|v| v.path_of(frn)).flatten());
     let privacy = changes::Privacy {
-        profiles: None,
-        mine: None,
         everything: true,
+        ..changes::Privacy::default()
     };
     let mut paths = 0usize;
     while usn < data.next {

@@ -10,11 +10,13 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use arke_core::journal::Change;
 
 use crate::usn::{
-    INTERESTING, REASON_FILE_DELETE, REASON_RENAME_NEW_NAME, REASON_RENAME_OLD_NAME, Record,
+    ATTRIBUTE_HIDDEN, ATTRIBUTE_SYSTEM, INTERESTING, REASON_FILE_DELETE, REASON_RENAME_NEW_NAME,
+    REASON_RENAME_OLD_NAME, Record,
 };
 
 /// Folder FRN to its current path.
@@ -77,12 +79,22 @@ impl<F: FnMut(u128) -> Option<PathBuf>> Resolve for Cached<F> {
     }
 }
 
+/// Checks whether the connected user may list a directory outside profile folders.
+pub(crate) type AccessFn = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+
 /// Limits what is sent to what the connected user may see.
+#[derive(Default)]
 pub(crate) struct Privacy {
     /// Where all profiles live (`C:\Users`).
     pub(crate) profiles: Option<PathBuf>,
+    /// Additional profile directories enumerated from `HKLM\...\ProfileList` (e.g. moved profiles
+    /// on another drive), excluding `mine` and `Public`.
+    pub(crate) other_profiles: Vec<PathBuf>,
     /// The connected user's own profile.
     pub(crate) mine: Option<PathBuf>,
+    /// Optional NTFS `AccessCheck` predicate for directories outside `mine`, `Public`, and
+    /// `profiles`.
+    pub(crate) access: Option<AccessFn>,
     /// Everything: only for the console probes an administrator runs (`cli.rs`), never a client.
     pub(crate) everything: bool,
 }
@@ -98,17 +110,37 @@ impl Privacy {
         if self.everything {
             return true;
         }
-        let Some(profiles) = &self.profiles else {
-            return self
-                .mine
+        let path_key = key(path);
+        // Block anything strictly inside other profiles registered in `ProfileList` (even on
+        // another drive), allowing the profile root itself just like `C:\Users\Bob`.
+        for other in &self.other_profiles {
+            let other_key = key(other);
+            if key_within(&path_key, &other_key) && path_key != other_key {
+                return false;
+            }
+        }
+        if let Some(mine) = &self.mine
+            && key_within(&path_key, &key(mine))
+            && self
+                .profiles
                 .as_ref()
-                .is_some_and(|mine| key_within(&key(path), &key(mine)));
-        };
-        let (path, profiles_key) = (key(path), key(profiles));
-        if !key_within(&path, &profiles_key) {
+                .is_none_or(|profiles| mine.parent().is_some_and(|p| key(p) == key(profiles)))
+        {
             return true;
         }
-        let Some(rest) = path.strip_prefix(profiles_key.as_str()) else {
+        let Some(profiles) = &self.profiles else {
+            return false;
+        };
+        let profiles_key = key(profiles);
+        if !key_within(&path_key, &profiles_key) {
+            // Outside profile folders: enforce NTFS AccessCheck on the parent directory when
+            // available so restricted system/shared directories stay hidden.
+            return match (&self.access, path.parent()) {
+                (Some(check), Some(dir)) => check(dir),
+                _ => true,
+            };
+        }
+        let Some(rest) = path_key.strip_prefix(profiles_key.as_str()) else {
             return true;
         };
         let mut parts = rest
@@ -125,9 +157,7 @@ impl Privacy {
         if owner.eq_ignore_ascii_case("public") {
             return true;
         }
-        self.mine.as_ref().is_some_and(|mine| {
-            key_within(&path, &key(mine)) && mine.parent().is_some_and(|p| key(p) == profiles_key)
-        })
+        false
     }
 }
 
@@ -177,7 +207,9 @@ pub(crate) fn to_changes(
             continue;
         };
         let moved_in = rec.is_dir() && rec.reason & REASON_RENAME_NEW_NAME != 0;
-        let visible = privacy.allows(&path) && !inside_skipped(&path);
+        let hidden_system = rec.attributes & (ATTRIBUTE_HIDDEN | ATTRIBUTE_SYSTEM)
+            == (ATTRIBUTE_HIDDEN | ATTRIBUTE_SYSTEM);
+        let visible = !hidden_system && privacy.allows(&path) && !inside_skipped(&path);
         if renames && rec.is_dir() {
             if rec.reason & REASON_RENAME_OLD_NAME != 0 && visible {
                 // Held for the record of the new name.
@@ -240,7 +272,7 @@ mod tests {
         Privacy {
             profiles: Some(PathBuf::from(r"C:\Users")),
             mine: Some(PathBuf::from(r"C:\Users\Me")),
-            everything: false,
+            ..Privacy::default()
         }
     }
 
@@ -422,8 +454,7 @@ mod tests {
         );
         let nobody = Privacy {
             profiles: Some(PathBuf::from(r"C:\Users")),
-            mine: None,
-            everything: false,
+            ..Privacy::default()
         };
         assert!(
             !nobody.allows(Path::new(r"C:\Users\Me\a.txt")),
@@ -436,18 +467,13 @@ mod tests {
     #[test]
     fn without_the_profiles_folder_only_ones_own_profile_is_shown() {
         let mine_only = Privacy {
-            profiles: None,
             mine: Some(PathBuf::from(r"C:\Users\Me")),
-            everything: false,
+            ..Privacy::default()
         };
         assert!(mine_only.allows(Path::new(r"C:\Users\Me\Desktop\a.txt")));
         assert!(!mine_only.allows(Path::new(r"C:\Users\Bob\Desktop\diary.txt")));
         assert!(!mine_only.allows(Path::new(r"C:\Windows\notepad.exe")));
-        let nobody = Privacy {
-            profiles: None,
-            mine: None,
-            everything: false,
-        };
+        let nobody = Privacy::default();
         assert!(!nobody.allows(Path::new(r"C:\Users\Bob\Desktop\diary.txt")));
         assert!(!nobody.allows(Path::new(r"C:\Windows\notepad.exe")));
     }
@@ -487,7 +513,7 @@ mod tests {
         let p = Privacy {
             profiles: Some(PathBuf::from(r"C:\Users")),
             mine: Some(PathBuf::from(r"C:\Users\a")),
-            everything: false,
+            ..Privacy::default()
         };
         for (path, allowed) in [
             (r"C:\Users\a\Desktop\x.txt", true),
@@ -508,5 +534,34 @@ mod tests {
         ] {
             assert_eq!(p.allows(Path::new(path)), allowed, "{path}");
         }
+    }
+
+    #[test]
+    fn hides_other_profiles_from_profile_list_and_enforces_access_predicate() {
+        let p = Privacy {
+            profiles: Some(PathBuf::from(r"C:\Users")),
+            other_profiles: vec![PathBuf::from(r"D:\Profiles\Bob")],
+            mine: Some(PathBuf::from(r"C:\Users\Me")),
+            access: Some(Arc::new(|dir| !dir.starts_with(r"E:\Restricted"))),
+            everything: false,
+        };
+        assert!(p.allows(Path::new(r"C:\Users\Me\doc.txt")));
+        assert!(p.allows(Path::new(r"C:\Users\Public\shared.txt")));
+        assert!(p.allows(Path::new(r"D:\Profiles\Bob")));
+        assert!(!p.allows(Path::new(r"D:\Profiles\Bob\Secret.txt")));
+        assert!(p.allows(Path::new(r"E:\Open\file.txt")));
+        assert!(!p.allows(Path::new(r"E:\Restricted\secret.txt")));
+    }
+
+    #[test]
+    fn usn_filters_hidden_system_records() {
+        let dirs: HashMap<u128, PathBuf> = [(5, PathBuf::from(r"C:\Data"))].into();
+        let mut resolve = Cached::new(|frn| dirs.get(&frn).cloned());
+        let mut secret = rec(10, 5, REASON_FILE_CREATE, false, "sys.dat");
+        secret.attributes |= ATTRIBUTE_HIDDEN | ATTRIBUTE_SYSTEM;
+        let visible = rec(11, 5, REASON_FILE_CREATE, false, "normal.txt");
+        let changes = to_changes(&[secret, visible], &mut resolve, &privacy(), true);
+        let paths: Vec<&Path> = changes.iter().map(|c| c.path.as_path()).collect();
+        assert_eq!(paths, [Path::new(r"C:\Data\normal.txt")]);
     }
 }

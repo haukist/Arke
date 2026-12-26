@@ -47,6 +47,8 @@ pub(crate) const REASON_RENAME_NEW_NAME: u32 = 0x2000;
 pub(crate) const REASON_BASIC_INFO_CHANGE: u32 = 0x8000;
 pub(crate) const REASON_HARD_LINK_CHANGE: u32 = 0x10000;
 pub(crate) const REASON_REPARSE_POINT_CHANGE: u32 = 0x100000;
+pub(crate) const ATTRIBUTE_HIDDEN: u32 = 0x2;
+pub(crate) const ATTRIBUTE_SYSTEM: u32 = 0x4;
 pub(crate) const ATTRIBUTE_DIRECTORY: u32 = 0x10;
 
 /// Changes that affect the index (name, size, time, hidden); others (permissions, compression,

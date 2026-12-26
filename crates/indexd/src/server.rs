@@ -12,6 +12,8 @@
 //! - Exits after a period without connections (the service is demand-started).
 
 use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::ffi::c_void;
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -24,19 +26,31 @@ use crate::sec::{OwnedHandle, SecurityDescriptor, is_plain_sid, token_user_sid};
 use arke_core::journal::Cursor;
 use arke_core::wide;
 use windows::Win32::Foundation::{
-    ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE,
-    INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL,
+    INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
-use windows::Win32::Security::{RevertToSelf, SECURITY_ATTRIBUTES, TOKEN_QUERY};
+use windows::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+use windows::Win32::Security::{
+    AccessCheck, DACL_SECURITY_INFORMATION, DuplicateTokenEx, GENERIC_MAPPING,
+    GROUP_SECURITY_INFORMATION, MapGenericMask, OWNER_SECURITY_INFORMATION, PRIVILEGE_SET,
+    PSECURITY_DESCRIPTOR, RevertToSelf, SECURITY_ATTRIBUTES, SecurityIdentification,
+    TOKEN_DUPLICATE, TOKEN_QUERY, TokenImpersonation,
+};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES,
-    FILE_GENERIC_READ, FILE_SHARE_MODE, FILE_WRITE_DATA, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    CreateFileW, FILE_ALL_ACCESS, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
+    FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    FILE_LIST_DIRECTORY, FILE_SHARE_MODE, FILE_WRITE_DATA, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
     ReadFile, WriteFile,
 };
+use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, ImpersonateNamedPipeClient,
     PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, PeekNamedPipe,
+};
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
+    RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
 };
 use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentThread, INFINITE, OpenThreadToken, SetEvent, WaitForMultipleObjects,
@@ -378,9 +392,19 @@ impl Server {
         if client.profile.is_none() {
             log::warn!("cannot find the profile folder of {}", client.sid);
         }
+        let other_profiles = other_profiles_from_registry(client.profile.as_deref());
+        let access: crate::changes::AccessFn = match client.token {
+            Some(token) => {
+                let checker = Arc::new(DirAccess::new(token));
+                Arc::new(move |dir| checker.can_list(dir))
+            }
+            None => Arc::new(|_| false),
+        };
         let privacy = Privacy {
             profiles: profiles_dir(),
+            other_profiles,
             mine: client.profile,
+            access: Some(access),
             everything: false,
         };
         // With no version both speak still send ours so the client knows, then disconnect.
@@ -628,6 +652,9 @@ struct Followed {
 struct Client {
     sid: String,
     profile: Option<PathBuf>,
+    /// Duplicated `SecurityIdentification` impersonation token for `AccessCheck` only; never
+    /// used to impersonate or act as the client.
+    token: Option<OwnedHandle>,
 }
 
 /// Identifies the user on the other end of the pipe, reverting to the service's own identity
@@ -638,9 +665,10 @@ fn identify(pipe: &OwnedHandle) -> Option<Client> {
     let mut token = HANDLE::default();
     // SAFETY: no arguments; the pseudo handle of this thread needs no closing.
     let thread = unsafe { GetCurrentThread() };
-    // SAFETY: this thread is impersonating the client; asks for query access only and opens
-    // the token as the service itself (OpenAsSelf).
-    let opened = unsafe { OpenThreadToken(thread, TOKEN_QUERY, true, &raw mut token) };
+    // SAFETY: this thread is impersonating the client; asks for query and duplicate access only
+    // and opens the token as the service itself (OpenAsSelf).
+    let opened =
+        unsafe { OpenThreadToken(thread, TOKEN_QUERY | TOKEN_DUPLICATE, true, &raw mut token) };
     // SAFETY: plain Win32 call. If reverting fails we must not continue, since the thread would
     // still carry the client's identity.
     if unsafe { RevertToSelf() }.is_err() {
@@ -650,7 +678,267 @@ fn identify(pipe: &OwnedHandle) -> Option<Client> {
     let token = OwnedHandle(token);
     let sid = token_user_sid(token.0)?;
     let profile = user_profile(token.0);
-    Some(Client { sid, profile })
+    let mut dup = HANDLE::default();
+    // Keep at SecurityIdentification level: matches client.rs's SQOS flag and is sufficient for
+    // AccessCheck without allowing impersonation of the client.
+    // SAFETY: `token` is valid with TOKEN_DUPLICATE; `dup` is a valid out pointer.
+    let duplicated = unsafe {
+        DuplicateTokenEx(
+            token.0,
+            TOKEN_QUERY,
+            None,
+            SecurityIdentification,
+            TokenImpersonation,
+            &raw mut dup,
+        )
+    };
+    let dup = match duplicated {
+        Ok(()) => Some(OwnedHandle(dup)),
+        Err(err) => {
+            log::warn!("cannot duplicate client token for AccessCheck: {err}");
+            None
+        }
+    };
+    Some(Client {
+        sid,
+        profile,
+        token: dup,
+    })
+}
+
+/// Memory allocated by Win32 `LocalAlloc`, freed on drop.
+struct LocalBuf(*mut c_void);
+
+impl Drop for LocalBuf {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: allocated by `GetNamedSecurityInfoW` and freed exactly once here.
+            let _ = unsafe { LocalFree(Some(HLOCAL(self.0))) };
+        }
+    }
+}
+
+/// Owned registry key closed on drop.
+struct RegKey(HKEY);
+
+impl Drop for RegKey {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is an open key returned by `RegOpenKeyExW`.
+        let _ = unsafe { RegCloseKey(self.0) };
+    }
+}
+
+fn expand_env(raw: &str) -> PathBuf {
+    let wide_raw = wide(raw);
+    let mut buf = vec![0u16; 1024];
+    // SAFETY: `wide_raw` is NUL-terminated and `buf` is valid writable storage.
+    let written = unsafe { ExpandEnvironmentStringsW(PCWSTR(wide_raw.as_ptr()), Some(&mut buf)) };
+    if written == 0 || written as usize > buf.len() {
+        return PathBuf::from(raw);
+    }
+    let end = (written as usize).saturating_sub(1);
+    PathBuf::from(String::from_utf16_lossy(&buf[..end]))
+}
+
+fn read_profile_image_path(subkey: HKEY) -> Option<PathBuf> {
+    let value_name = wide("ProfileImagePath");
+    let mut kind = REG_VALUE_TYPE::default();
+    let mut buf = vec![0u16; 1024];
+    let mut byte_len = (buf.len() * size_of::<u16>()) as u32;
+    // SAFETY: `value_name` is NUL-terminated; `buf` holds `byte_len` bytes.
+    let status = unsafe {
+        RegQueryValueExW(
+            subkey,
+            PCWSTR(value_name.as_ptr()),
+            None,
+            Some(&raw mut kind),
+            Some(buf.as_mut_ptr().cast()),
+            Some(&raw mut byte_len),
+        )
+    };
+    if status.is_err() || (kind != REG_SZ && kind != REG_EXPAND_SZ) {
+        return None;
+    }
+    let units = (byte_len as usize) / size_of::<u16>();
+    let end = buf[..units.min(buf.len())]
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or_else(|| units.min(buf.len()));
+    let text = String::from_utf16_lossy(&buf[..end]);
+    if text.is_empty() {
+        return None;
+    }
+    Some(if kind == REG_EXPAND_SZ {
+        expand_env(&text)
+    } else {
+        PathBuf::from(text)
+    })
+}
+
+/// Enumerates all user profile folders registered under `HKLM\...\ProfileList`, excluding `mine`
+/// and `Public`, so moved profiles on other drives remain hidden.
+fn other_profiles_from_registry(mine: Option<&Path>) -> Vec<PathBuf> {
+    let path = wide(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList");
+    let mut root = HKEY::default();
+    // SAFETY: `path` is NUL-terminated and `root` is a valid out pointer.
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(path.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &raw mut root,
+        )
+    }
+    .is_err()
+    {
+        return Vec::new();
+    }
+    let root = RegKey(root);
+    let mine_key = mine.map(arke_core::path::key);
+    let mut out = Vec::new();
+    let mut name_buf = [0u16; 256];
+    let mut index = 0u32;
+    loop {
+        let mut name_len = name_buf.len() as u32;
+        // SAFETY: `root.0` is an open key; `name_buf` holds `name_len` UTF-16 units.
+        let res = unsafe {
+            RegEnumKeyExW(
+                root.0,
+                index,
+                Some(PWSTR(name_buf.as_mut_ptr())),
+                &raw mut name_len,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        if res.is_err() {
+            break;
+        }
+        index += 1;
+        let mut sub = HKEY::default();
+        // SAFETY: `name_buf[..name_len]` is NUL-terminated by `RegEnumKeyExW`.
+        if unsafe {
+            RegOpenKeyExW(
+                root.0,
+                PCWSTR(name_buf.as_ptr()),
+                Some(0),
+                KEY_READ,
+                &raw mut sub,
+            )
+        }
+        .is_err()
+        {
+            continue;
+        }
+        let sub = RegKey(sub);
+        let Some(profile) = read_profile_image_path(sub.0) else {
+            continue;
+        };
+        if profile
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("Public"))
+        {
+            continue;
+        }
+        if mine_key
+            .as_deref()
+            .is_some_and(|m| arke_core::path::key(&profile) == m)
+        {
+            continue;
+        }
+        out.push(profile);
+    }
+    out
+}
+
+/// Cached per-directory NTFS `AccessCheck(..., FILE_LIST_DIRECTORY, ...)` evaluator for a
+/// connected client's `SecurityIdentification` token.
+struct DirAccess {
+    token: OwnedHandle,
+    cache: Mutex<HashMap<PathBuf, bool>>,
+}
+
+impl DirAccess {
+    const MAX_CACHE: usize = 8192;
+
+    fn new(token: OwnedHandle) -> Self {
+        Self {
+            token,
+            cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn can_list(&self, dir: &Path) -> bool {
+        if let Some(&allowed) = self.cache.lock().get(dir) {
+            return allowed;
+        }
+        let (allowed, cacheable) = self.check_acl(dir);
+        if cacheable {
+            let mut cache = self.cache.lock();
+            if cache.len() >= Self::MAX_CACHE {
+                cache.clear();
+            }
+            cache.insert(dir.to_path_buf(), allowed);
+        }
+        allowed
+    }
+
+    /// Returns `(allowed, cacheable)`; transient missing-path errors are not cached so a
+    /// recreated directory does not stay hidden until eviction.
+    fn check_acl(&self, dir: &Path) -> (bool, bool) {
+        use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
+        let name = wide(dir.as_os_str());
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: `name` is NUL-terminated; `descriptor` is a valid out pointer.
+        let status = unsafe {
+            GetNamedSecurityInfoW(
+                PCWSTR(name.as_ptr()),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                None,
+                None,
+                &raw mut descriptor,
+            )
+        };
+        if status.is_err() || descriptor.0.is_null() {
+            let cacheable = status != ERROR_FILE_NOT_FOUND && status != ERROR_PATH_NOT_FOUND;
+            return (false, cacheable);
+        }
+        let _descriptor = LocalBuf(descriptor.0);
+        let mapping = GENERIC_MAPPING {
+            GenericRead: FILE_GENERIC_READ.0,
+            GenericWrite: FILE_GENERIC_WRITE.0,
+            GenericExecute: FILE_GENERIC_EXECUTE.0,
+            GenericAll: FILE_ALL_ACCESS.0,
+        };
+        let mut desired = FILE_LIST_DIRECTORY.0;
+        // SAFETY: plain struct pointers valid for the call.
+        unsafe { MapGenericMask(&raw mut desired, &raw const mapping) };
+        let mut priv_set = PRIVILEGE_SET::default();
+        let mut priv_len = size_of::<PRIVILEGE_SET>() as u32;
+        let mut granted = 0u32;
+        let mut allowed = windows::core::BOOL::from(false);
+        // SAFETY: `descriptor` is owned by `_descriptor`; `self.token.0` is a valid
+        // `SecurityIdentification` impersonation token; all out pointers are valid.
+        let ok = unsafe {
+            AccessCheck(
+                descriptor,
+                self.token.0,
+                desired,
+                &raw const mapping,
+                Some(&raw mut priv_set),
+                &raw mut priv_len,
+                &raw mut granted,
+                &raw mut allowed,
+            )
+        };
+        (ok.is_ok() && allowed.as_bool(), true)
+    }
 }
 
 fn read_wide_path(f: impl Fn(PWSTR, *mut u32) -> bool) -> Option<PathBuf> {
@@ -889,7 +1177,7 @@ mod tests {
         let privacy = Privacy {
             profiles: profiles_dir(),
             mine: seen[0].clone(),
-            everything: false,
+            ..Privacy::default()
         };
         assert!(privacy.allows(&home.join(r"Desktop\a.txt")));
 
@@ -1355,5 +1643,88 @@ mod tests {
         }
         drop(client);
         server.stop();
+    }
+
+    #[test]
+    fn dir_access_checks_ntfs_dacl_permissions() {
+        use windows::Win32::Security::Authorization::SetNamedSecurityInfoW;
+        use windows::Win32::Security::{
+            ACL, ACL_REVISION, InitializeAcl, PROTECTED_DACL_SECURITY_INFORMATION,
+            UNPROTECTED_DACL_SECURITY_INFORMATION,
+        };
+        use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+        struct Restore(PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let w = wide(self.0.as_os_str());
+                // SAFETY: restores inherited DACL so tempdir cleanup succeeds.
+                let _ = unsafe {
+                    SetNamedSecurityInfoW(
+                        PCWSTR(w.as_ptr()),
+                        SE_FILE_OBJECT,
+                        DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                };
+            }
+        }
+
+        // SAFETY: pseudo handle for the current process needs no closing.
+        let current = unsafe { GetCurrentProcess() };
+        let mut proc_token = HANDLE::default();
+        // SAFETY: `current` is the process pseudo handle; `proc_token` is valid out pointer.
+        unsafe { OpenProcessToken(current, TOKEN_QUERY | TOKEN_DUPLICATE, &raw mut proc_token) }
+            .unwrap();
+        let proc_token = OwnedHandle(proc_token);
+        let mut imp = HANDLE::default();
+        // SAFETY: duplicates current process token at SecurityIdentification level for AccessCheck.
+        unsafe {
+            DuplicateTokenEx(
+                proc_token.0,
+                TOKEN_QUERY,
+                None,
+                SecurityIdentification,
+                TokenImpersonation,
+                &raw mut imp,
+            )
+        }
+        .unwrap();
+        let access = DirAccess::new(OwnedHandle(imp));
+
+        let dir = tempfile::tempdir().unwrap();
+        assert!(access.can_list(dir.path()));
+
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        let _restore = Restore(locked.clone());
+        let mut empty = [0u64; 2];
+        // SAFETY: buffer holds an ACL header (8 bytes) and size matches.
+        unsafe {
+            InitializeAcl(
+                empty.as_mut_ptr().cast(),
+                size_of_val(&empty) as u32,
+                ACL_REVISION,
+            )
+        }
+        .unwrap();
+        let w = wide(locked.as_os_str());
+        // SAFETY: NUL-terminated path and initialized ACL live for the call.
+        let set = unsafe {
+            SetNamedSecurityInfoW(
+                PCWSTR(w.as_ptr()),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(empty.as_ptr().cast::<ACL>()),
+                None,
+            )
+        };
+        assert!(set.is_ok(), "{set:?}");
+        assert!(!access.can_list(&locked));
     }
 }
