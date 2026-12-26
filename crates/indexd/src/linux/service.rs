@@ -18,6 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::io::{self, Read as _, Seek as _};
 use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -118,11 +119,32 @@ pub(crate) struct Service {
     next_top: AtomicUsize,
 }
 
+/// Creates `path` with mode `0o700` (without changing its parent's mode) and tightens permissions
+/// on existing installs so journal data and private mounts are readable only by root.
+fn make_private_dir(path: &Path) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "private directory must not be a symlink",
+                ));
+            }
+        }
+        Err(err) => return Err(err),
+    }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+}
+
 impl Service {
     /// The service, with the thread that answers position requests as root.
     pub(crate) fn start(config: Config) -> io::Result<Arc<Self>> {
-        std::fs::create_dir_all(config.journals())?;
-        std::fs::create_dir_all(config.top())?;
+        make_private_dir(&config.journals())?;
+        make_private_dir(&config.top())?;
         let (asks, asked) = flume::unbounded::<CursorAsk>();
         let service = Arc::new(Self {
             config,

@@ -15,6 +15,7 @@ use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
 use arke_core::journal::{Change, Cursor};
@@ -113,7 +114,14 @@ impl Changelog {
             out.extend_from_slice(bytes);
         }
         let partial = path.with_extension("partial");
-        let mut file = std::fs::File::create(&partial)?;
+        // Remove any stale file or symlink before creating anew with 0600 permissions.
+        let _ = std::fs::remove_file(&partial);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&partial)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         file.write_all(&out)?;
         file.sync_all()?;
         std::fs::rename(&partial, path)

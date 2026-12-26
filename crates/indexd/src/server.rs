@@ -218,15 +218,24 @@ impl Server {
                 std::thread::sleep(Duration::from_millis(50));
                 continue;
             }
-            let next = self
-                .create_instance(&sd, false)
-                .ok_or_else(|| io::Error::other("cannot create the next pipe instance"))?;
-            let pipe = std::mem::replace(&mut current, next);
             if self.active.fetch_add(1, Ordering::SeqCst) >= MAX_CLIENTS {
                 self.active.fetch_sub(1, Ordering::SeqCst);
                 log::warn!("too many clients");
+                // Reuse the current instance instead of creating a (MAX_CLIENTS + 2)th one.
+                // SAFETY: current is a valid, connected pipe handle.
+                let _ = unsafe { DisconnectNamedPipe(current.0) };
+                std::thread::sleep(Duration::from_millis(10));
                 continue;
             }
+            let Some(next) = self.create_instance(&sd, false) else {
+                self.active.fetch_sub(1, Ordering::SeqCst);
+                log::warn!("cannot create the next pipe instance; keeping server alive");
+                // SAFETY: current is a valid, connected pipe handle.
+                let _ = unsafe { DisconnectNamedPipe(current.0) };
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            };
+            let pipe = std::mem::replace(&mut current, next);
             let server = Arc::clone(self);
             let spawned = std::thread::Builder::new()
                 .name("indexd-client".into())
@@ -249,7 +258,10 @@ impl Server {
                     *server.last_active.lock() = Instant::now();
                     server.active.fetch_sub(1, Ordering::SeqCst);
                 });
-            if spawned.is_err() {
+            if let Err(err) = spawned {
+                // `pipe` was already dropped and closed when thread spawn failed, disconnecting
+                // the client end automatically.
+                log::warn!("cannot spawn client thread: {err}");
                 self.active.fetch_sub(1, Ordering::SeqCst);
             }
         }
@@ -1064,5 +1076,65 @@ mod tests {
             owner_access: false,
         });
         assert!(server.run().is_err());
+    }
+
+    /// Connecting more than `MAX_CLIENTS` clients must reject the extras without crashing the
+    /// server, and freeing one slot must allow a new client to talk again.
+    #[test]
+    fn handles_more_than_max_clients_without_crashing() {
+        let me = crate::sec::current_user_sid().unwrap();
+        let (server, pipe_name) = start("max-clients", vec![me], true);
+        let connect = || {
+            let mut last = None;
+            for _ in 0..20 {
+                match std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&pipe_name)
+                {
+                    Ok(file) => return Ok(file),
+                    Err(err) => {
+                        last = Some(err);
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
+            Err(last.unwrap())
+        };
+        let mut held = Vec::new();
+        for _ in 0..MAX_CLIENTS {
+            held.push(connect().expect("client within limit connects"));
+        }
+        // Wait until all MAX_CLIENTS slots are occupied.
+        let started = Instant::now();
+        while server.active.load(Ordering::SeqCst) < MAX_CLIENTS {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Connect two extra clients past MAX_CLIENTS; the server must reject them cleanly.
+        for _ in 0..2 {
+            let mut extra = connect().expect("pipe instance remains available");
+            let hello = proto::hello(false, proto::CAPS);
+            let _ = proto::write_frame(&mut extra, &hello.encode());
+            assert!(
+                proto::read_frame(&mut extra).is_err(),
+                "extra client beyond MAX_CLIENTS must be disconnected"
+            );
+        }
+        // Drop one active client and confirm the server still serves new requests.
+        held.pop();
+        let started = Instant::now();
+        while server.active.load(Ordering::SeqCst) >= MAX_CLIENTS {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut fresh = connect().expect("fresh client connects after slot frees");
+        let hello = proto::hello(false, proto::CAPS);
+        proto::write_frame(&mut fresh, &hello.encode()).unwrap();
+        let frame = proto::read_frame(&mut fresh).unwrap();
+        assert!(matches!(Reply::decode(&frame), Some(Reply::Hello { .. })));
+        drop(held);
+        drop(fresh);
+        server.stop();
     }
 }
