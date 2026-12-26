@@ -10,7 +10,8 @@
 //!
 //! - Files over [`MAX_FILE`] aren't read; only the first [`MAX_PAGES`] pages are searched.
 //! - Every stream is decompressed up to a cap, so a decompression bomb fails instead of
-//!   exhausting memory; images are dropped while loading.
+//!   exhausting memory; images are dropped while loading. Per page, extracted text is capped at
+//!   4 MiB, form XObject calls at 256, and total decompressed form bytes at 32 MiB.
 //! - Files that need a password are skipped. Files encrypted only to restrict printing or
 //!   copying (an empty user password, which any viewer opens without asking) are searched.
 //! - `stop` is polled between pages and while walking a page, so a slow file ends at the
@@ -37,6 +38,12 @@ const MAX_STREAM: usize = 16 * 1024 * 1024;
 const MAX_PAGE_CONTENT: usize = 32 * 1024 * 1024;
 /// Nesting of form XObjects followed.
 const MAX_FORM_DEPTH: usize = 4;
+/// Maximum UTF-8 bytes accumulated in a single page's extracted text buffer.
+const MAX_PAGE_TEXT: usize = 4 * 1024 * 1024;
+/// Maximum form XObject invocations processed per page (prevents DAG amplification).
+const MAX_FORM_CALLS: usize = 256;
+/// Maximum total decompressed bytes across all form XObjects on one page.
+const MAX_FORM_BYTES: usize = 32 * 1024 * 1024;
 /// Operators between two polls of the stop check.
 const STOP_EVERY: usize = 4096;
 /// A gap in a `TJ` array wider than this (thousandths of a text space unit) is a word break.
@@ -140,6 +147,8 @@ fn page_text(doc: &Document, page: ObjectId, stop: &mut dyn FnMut() -> bool) -> 
         text: String::new(),
         state: TextState::default(),
         ops: 0,
+        form_calls: 0,
+        form_bytes: 0,
         stop,
         stopped: false,
     };
@@ -170,6 +179,8 @@ struct Walker<'a, 's> {
     text: String,
     state: TextState,
     ops: usize,
+    form_calls: usize,
+    form_bytes: usize,
     stop: &'s mut dyn FnMut() -> bool,
     stopped: bool,
 }
@@ -181,7 +192,7 @@ impl<'a> Walker<'a, '_> {
             if self.ops.is_multiple_of(STOP_EVERY) && (self.stop)() {
                 self.stopped = true;
             }
-            if self.stopped {
+            if self.stopped || self.text.len() >= MAX_PAGE_TEXT {
                 return;
             }
             let float = |i: usize| op.operands.get(i).and_then(|o| o.as_float().ok());
@@ -238,9 +249,15 @@ impl<'a> Walker<'a, '_> {
         if scale < f32::EPSILON { 1.0 } else { scale }
     }
 
+    fn push_char(&mut self, c: char) {
+        if self.text.len() + c.len_utf8() <= MAX_PAGE_TEXT {
+            self.text.push(c);
+        }
+    }
+
     fn line_break(&mut self) {
         if !self.text.is_empty() && !self.text.ends_with('\n') {
-            self.text.push('\n');
+            self.push_char('\n');
         }
         self.state.shown_y = None;
     }
@@ -257,13 +274,16 @@ impl<'a> Walker<'a, '_> {
         }
         self.state.shown_y = Some(y);
         for item in items {
+            if self.text.len() >= MAX_PAGE_TEXT {
+                return;
+            }
             match item {
                 Object::String(bytes, _) => self.decode(bytes),
                 Object::Integer(_) | Object::Real(_)
                     if item.as_float().is_ok_and(|gap| -gap > TJ_SPACE)
                         && !self.text.ends_with(char::is_whitespace) =>
                 {
-                    self.text.push(' ');
+                    self.push_char(' ');
                 }
                 _ => {}
             }
@@ -279,34 +299,61 @@ impl<'a> Walker<'a, '_> {
         match encoding {
             Some(encoding) => {
                 if let Ok(text) = Document::decode_text(encoding, bytes) {
-                    self.text.extend(
-                        text.chars()
-                            .map(|c| if c.is_control() && c != '\n' { ' ' } else { c }),
-                    );
+                    for c in text.chars() {
+                        if self.text.len() >= MAX_PAGE_TEXT {
+                            return;
+                        }
+                        self.push_char(if c.is_control() && c != '\n' { ' ' } else { c });
+                    }
                 }
             }
             // No usable font: plain bytes are most likely Latin text.
-            None => self.text.extend(bytes.iter().map(|&b| {
-                if b.is_ascii_graphic() {
-                    char::from(b)
-                } else {
-                    ' '
+            None => {
+                for &b in bytes {
+                    if self.text.len() >= MAX_PAGE_TEXT {
+                        return;
+                    }
+                    self.push_char(if b.is_ascii_graphic() {
+                        char::from(b)
+                    } else {
+                        ' '
+                    });
                 }
-            })),
+            }
         }
     }
 
     /// Walks the form XObject `name` with its own resources over the current ones.
     fn form(&mut self, name: &[u8], resources: &[&'a Dictionary], depth: usize) {
+        if (self.stop)() {
+            self.stopped = true;
+            return;
+        }
+        if self.form_calls >= MAX_FORM_CALLS
+            || self.form_bytes >= MAX_FORM_BYTES
+            || self.text.len() >= MAX_PAGE_TEXT
+        {
+            return;
+        }
         let Some(stream) = resources
             .iter()
             .find_map(|res| form_named(self.doc, res, name))
         else {
             return;
         };
-        let Ok(bytes) = stream.decompressed_content_with_limit(MAX_STREAM) else {
+        let remaining = MAX_FORM_BYTES.saturating_sub(self.form_bytes);
+        let limit = MAX_STREAM.min(remaining);
+        if limit == 0 {
+            return;
+        }
+        self.form_calls += 1;
+        let Ok(bytes) = stream.decompressed_content_with_limit(limit) else {
+            // Charge the attempted budget so repeatedly invoking an oversized form cannot keep
+            // triggering full decompression up to `limit`.
+            self.form_bytes = self.form_bytes.saturating_add(limit);
             return;
         };
+        self.form_bytes = self.form_bytes.saturating_add(bytes.len());
         let Ok(content) = Content::decode(&bytes) else {
             return;
         };
@@ -664,6 +711,57 @@ mod tests {
         let mut bytes = Vec::new();
         doc.save_to(&mut bytes).unwrap();
         assert_eq!(lines(&bytes), ["HelloWorld again", "inside a form"]);
+    }
+
+    #[test]
+    fn form_xobject_amplification_is_capped() {
+        let mut doc = Document::with_version("1.7");
+        let font = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+            "Encoding" => "WinAnsiEncoding",
+        });
+        let leaf = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Form",
+                "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+            },
+            b"BT /F1 12 Tf (leaf) Tj ET".to_vec(),
+        ));
+        let mid_body = "/L Do ".repeat(16);
+        let mid = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Form",
+                "Resources" => dictionary! { "XObject" => dictionary! { "L" => leaf } },
+            },
+            mid_body.into_bytes(),
+        ));
+        let top_body = "/M Do ".repeat(32);
+        let content = doc.add_object(Stream::new(Dictionary::new(), top_body.into_bytes()));
+        let pages = doc.new_object_id();
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages, "Contents" => content,
+            "Resources" => dictionary! {
+                "Font" => dictionary! { "F1" => font },
+                "XObject" => dictionary! { "M" => mid },
+            },
+        });
+        doc.objects.insert(
+            pages,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1,
+            }),
+        );
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+        doc.trailer.set("Root", catalog);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        let out = lines(&bytes);
+        let leaf_count = out.iter().filter(|l| l.as_str() == "leaf").count();
+        assert!(leaf_count > 0);
+        assert!(
+            leaf_count < MAX_FORM_CALLS,
+            "expected fewer than {MAX_FORM_CALLS} leaf invocations, got {leaf_count}"
+        );
     }
 
     /// How long a PDF of 300 full pages takes to search to its end, in Latin letters and in CJK
