@@ -56,7 +56,7 @@ pub struct SecretService;
 impl SecretStore for SecretService {
     fn load(&self, url: &RemoteUrl) -> Option<String> {
         let user = url.user.as_deref()?;
-        match load(&url.host, user) {
+        match load(url, user) {
             Ok(secret) => secret,
             Err(err) => {
                 log::info!(
@@ -73,7 +73,7 @@ impl SecretStore for SecretService {
         let Some(user) = url.user.as_deref() else {
             return;
         };
-        if let Err(err) = save(&url.host, user, secret) {
+        if let Err(err) = save(url, user, secret) {
             log::warn!(
                 "keyring did not save the password for {}://{}: {err}",
                 url.scheme.as_str(),
@@ -86,7 +86,7 @@ impl SecretStore for SecretService {
         let Some(user) = url.user.as_deref() else {
             return;
         };
-        if let Err(err) = forget(&url.host, user) {
+        if let Err(err) = forget(url, user) {
             log::warn!(
                 "keyring did not delete the password for {}://{}: {err}",
                 url.scheme.as_str(),
@@ -96,14 +96,26 @@ impl SecretStore for SecretService {
     }
 }
 
-/// The attributes Arke's item for `host` and `user` has.
-fn attributes<'a>(host: &'a str, user: &'a str) -> HashMap<&'static str, &'a str> {
-    HashMap::from([("xdg:schema", SCHEMA), ("server", host), ("user", user)])
+/// The attributes Arke's item for `url` and `user` has, scoped by protocol and port so plaintext
+/// schemes (FTP/HTTP) never receive credentials saved for encrypted schemes (SFTP/WebDAVS).
+fn attributes(url: &RemoteUrl, user: &str) -> HashMap<&'static str, String> {
+    HashMap::from([
+        ("xdg:schema", SCHEMA.to_owned()),
+        ("protocol", url.scheme.as_str().to_owned()),
+        ("server", url.host.to_ascii_lowercase()),
+        ("port", url.port.to_string()),
+        ("user", user.to_owned()),
+    ])
 }
 
 /// The item's label, as the keyring's manager lists it.
-fn label(host: &str) -> String {
-    format!("Arke: {host}")
+fn label(url: &RemoteUrl) -> String {
+    let host = url.host.to_ascii_lowercase();
+    if host.contains(':') {
+        format!("Arke: {}://[{host}]:{}", url.scheme.as_str(), url.port)
+    } else {
+        format!("Arke: {}://{host}:{}", url.scheme.as_str(), url.port)
+    }
 }
 
 /// A `plain` session with the keyring, closed when dropped.
@@ -126,15 +138,15 @@ impl Session {
         Ok(Self { bus, path })
     }
 
-    /// Arke's items for `host` and `user`, unlocked when they can be (the user may be asked);
+    /// Arke's items for `url` and `user`, unlocked when they can be (the user may be asked);
     /// the locked ones are left out.
-    fn find(&self, host: &str, user: &str) -> zbus::Result<Vec<OwnedObjectPath>> {
+    fn find(&self, url: &RemoteUrl, user: &str) -> zbus::Result<Vec<OwnedObjectPath>> {
         let reply = self.bus.call_method(
             Some(SERVICE),
             SERVICE_PATH,
             Some(SERVICE_IFACE),
             "SearchItems",
-            &(attributes(host, user),),
+            &(attributes(url, user),),
         )?;
         let (mut unlocked, locked): (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) =
             reply.body().deserialize()?;
@@ -223,10 +235,10 @@ impl Drop for Session {
     }
 }
 
-/// The password saved for `user` on `host`, `None` when there is none.
-fn load(host: &str, user: &str) -> zbus::Result<Option<String>> {
+/// The password saved for `user` at `url`, `None` when there is none.
+fn load(url: &RemoteUrl, user: &str) -> zbus::Result<Option<String>> {
     let session = Session::open()?;
-    let items = session.find(host, user)?;
+    let items = session.find(url, user)?;
     if items.is_empty() {
         return Ok(None);
     }
@@ -249,18 +261,15 @@ fn load(host: &str, user: &str) -> zbus::Result<Option<String>> {
     Ok(found.flatten())
 }
 
-/// Saves `secret` as the password for `user` on `host` in the default keyring, over the one saved
+/// Saves `secret` as the password for `user` at `url` in the default keyring, over the one saved
 /// before.
-fn save(host: &str, user: &str, secret: &str) -> zbus::Result<()> {
+fn save(url: &RemoteUrl, user: &str, secret: &str) -> zbus::Result<()> {
     let session = Session::open()?;
     let properties: HashMap<&str, Value<'_>> = HashMap::from([
-        (
-            "org.freedesktop.Secret.Item.Label",
-            Value::from(label(host)),
-        ),
+        ("org.freedesktop.Secret.Item.Label", Value::from(label(url))),
         (
             "org.freedesktop.Secret.Item.Attributes",
-            Value::from(attributes(host, user)),
+            Value::from(attributes(url, user)),
         ),
     ]);
     let mut value = secret.as_bytes().to_vec();
@@ -291,10 +300,10 @@ fn save(host: &str, user: &str, secret: &str) -> zbus::Result<()> {
     Ok(())
 }
 
-/// Deletes the password saved for `user` on `host`.
-fn forget(host: &str, user: &str) -> zbus::Result<()> {
+/// Deletes the password saved for `user` at `url`.
+fn forget(url: &RemoteUrl, user: &str) -> zbus::Result<()> {
     let session = Session::open()?;
-    for item in session.find(host, user)? {
+    for item in session.find(url, user)? {
         let reply =
             session
                 .bus
@@ -311,12 +320,21 @@ mod tests {
 
     #[test]
     fn items_are_marked_as_arke_s_for_the_server_and_user() {
-        let attributes = attributes("nas.local", "me");
-        assert_eq!(attributes.get("xdg:schema"), Some(&SCHEMA));
-        assert_eq!(attributes.get("server"), Some(&"nas.local"));
-        assert_eq!(attributes.get("user"), Some(&"me"));
-        assert_eq!(attributes.len(), 3);
-        assert_eq!(label("nas.local"), "Arke: nas.local");
+        let sftp = RemoteUrl::parse_input("sftp://me@NAS.local:2222/home").unwrap();
+        let sftp_other_port = RemoteUrl::parse_input("sftp://me@nas.local:22/home").unwrap();
+        let ftp = RemoteUrl::parse_input("ftp://me@nas.local:2222/home").unwrap();
+        let ipv6 = RemoteUrl::parse_input("sftp://me@[::1]:22/home").unwrap();
+        let attrs = attributes(&sftp, "me");
+        assert_eq!(attrs.get("xdg:schema").map(String::as_str), Some(SCHEMA));
+        assert_eq!(attrs.get("protocol").map(String::as_str), Some("sftp"));
+        assert_eq!(attrs.get("server").map(String::as_str), Some("nas.local"));
+        assert_eq!(attrs.get("port").map(String::as_str), Some("2222"));
+        assert_eq!(attrs.get("user").map(String::as_str), Some("me"));
+        assert_eq!(attrs.len(), 5);
+        assert_ne!(attrs, attributes(&ftp, "me"));
+        assert_ne!(attrs, attributes(&sftp_other_port, "me"));
+        assert_eq!(label(&sftp), "Arke: sftp://nas.local:2222");
+        assert_eq!(label(&ipv6), "Arke: sftp://[::1]:22");
     }
 
     /// Against a real keyring: run alone on a session bus of its own with an unlocked keyring
