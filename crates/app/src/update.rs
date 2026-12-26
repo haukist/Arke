@@ -42,16 +42,74 @@ pub(crate) struct Version {
     pre: Vec<String>,
 }
 
+/// Whether `tag` (without leading `v`) is a strict ASCII SemVer-safe release tag: no `+`, path
+/// separators, `..`, whitespace, or control characters.
+fn is_safe_tag(raw: &str) -> bool {
+    !raw.is_empty()
+        && !raw.contains("..")
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+}
+
+/// Whether `name` is a plain single-segment release asset filename (no path separators, drive
+/// prefixes, NUL bytes, or `..`).
+fn is_plain_asset_name(name: &str) -> bool {
+    use std::path::Component;
+    if name.is_empty()
+        || name.contains(['/', '\\', ':', '\0'])
+        || name.contains("..")
+        || name.bytes().any(|b| b.is_ascii_control())
+    {
+        return false;
+    }
+    let mut parts = Path::new(name).components();
+    matches!(parts.next(), Some(Component::Normal(_))) && parts.next().is_none()
+}
+
+/// Whether `url` points to a release download asset under `https://github.com/{repo}/releases/download/<tag>/<asset>`.
+fn is_github_release_url(url: &str, repo: &str) -> bool {
+    if repo.is_empty()
+        || url
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return false;
+    }
+    let prefix = format!("https://github.com/{repo}/releases/download/");
+    if url.len() <= prefix.len() || !url[..prefix.len()].eq_ignore_ascii_case(&prefix) {
+        return false;
+    }
+    let rest = &url[prefix.len()..];
+    let Some((tag, asset)) = rest.split_once('/') else {
+        return false;
+    };
+    let tag_num = tag.strip_prefix('v').unwrap_or(tag);
+    is_safe_tag(tag_num) && is_plain_asset_name(asset) && !asset.contains(['%', '?', '#', '@'])
+}
+
 impl Version {
     pub(crate) fn parse(text: &str) -> Option<Self> {
-        let text = text.trim().trim_start_matches('v');
-        let text = text.split('+').next()?;
+        let text = text.trim();
+        let text = text.strip_prefix('v').unwrap_or(text);
+        if !is_safe_tag(text) {
+            return None;
+        }
         let (core, pre) = match text.split_once('-') {
-            Some((c, p)) => (c, p.split('.').map(str::to_string).collect()),
+            Some((c, p)) => {
+                let segs: Vec<String> = p.split('.').map(str::to_string).collect();
+                if segs.iter().any(|s| {
+                    s.is_empty() || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                }) {
+                    return None;
+                }
+                (c, segs)
+            }
             None => (text, Vec::new()),
         };
         let mut parts = core.split('.').map(str::parse::<u64>);
-        let (Some(Ok(a)), Some(Ok(b)), Some(Ok(c))) = (parts.next(), parts.next(), parts.next())
+        let (Some(Ok(a)), Some(Ok(b)), Some(Ok(c)), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
         else {
             return None;
         };
@@ -194,8 +252,8 @@ const SETUP_SUFFIX: &str = "-setup";
 /// Pick from the GitHub releases list the newest one visible on this channel, newer than `current`,
 /// with an exe for this architecture: the installer when the installer put this copy here (it
 /// keeps Settings > Apps up to date and can write to Program Files), else the single exe.
-pub(crate) fn pick(json: &str, channel: Channel, current: &Version) -> Option<Release> {
-    pick_for(json, channel, current, &asset_suffix())
+pub(crate) fn pick(json: &str, repo: &str, channel: Channel, current: &Version) -> Option<Release> {
+    pick_for(json, repo, channel, current, &asset_suffix())
 }
 
 /// Whether the installer put the running exe where it is (its uninstaller sits next to it).
@@ -220,16 +278,26 @@ pub(crate) fn is_setup(path: &Path) -> bool {
 }
 
 /// [`pick`] for the architecture whose assets end in `suffix`.
-fn pick_for(json: &str, channel: Channel, current: &Version, suffix: &str) -> Option<Release> {
+fn pick_for(
+    json: &str,
+    repo: &str,
+    channel: Channel,
+    current: &Version,
+    suffix: &str,
+) -> Option<Release> {
     let list: serde_json::Value = serde_json::from_str(json).ok()?;
     let mut best: Option<(Version, Release)> = None;
     for item in list.as_array()? {
         if item["draft"].as_bool() == Some(true) {
             continue;
         }
-        let Some(version) = item["tag_name"].as_str().and_then(Version::parse) else {
+        let Some(raw_tag) = item["tag_name"].as_str() else {
             continue;
         };
+        let Some(version) = Version::parse(raw_tag) else {
+            continue;
+        };
+        let tag = raw_tag.strip_prefix('v').unwrap_or(raw_tag);
         if version.channel() > channel || version <= *current {
             continue;
         }
@@ -237,8 +305,6 @@ fn pick_for(json: &str, channel: Channel, current: &Version, suffix: &str) -> Op
             continue;
         }
         let assets = item["assets"].as_array().cloned().unwrap_or_default();
-        let tag = item["tag_name"].as_str().unwrap_or_default();
-        let tag = tag.strip_prefix('v').unwrap_or(tag);
         let exe = assets.iter().find(|a| {
             a["name"]
                 .as_str()
@@ -248,21 +314,25 @@ fn pick_for(json: &str, channel: Channel, current: &Version, suffix: &str) -> Op
             continue;
         };
         let exe_name = exe["name"].as_str().unwrap_or_default().to_string();
-        let sha_url = assets
-            .iter()
-            .find(|a| a["name"].as_str() == Some(&format!("{exe_name}.sha256")))
-            .and_then(|a| a["browser_download_url"].as_str())
-            .map(str::to_string);
+        if !is_plain_asset_name(&exe_name) {
+            continue;
+        }
         let exe_url = exe["browser_download_url"]
             .as_str()
             .unwrap_or_default()
             .to_string();
+        if !is_github_release_url(&exe_url, repo) {
+            log::warn!("update: skipping {raw_tag} with untrusted asset url");
+            continue;
+        }
+        let sha_url = assets
+            .iter()
+            .find(|a| a["name"].as_str() == Some(&format!("{exe_name}.sha256")))
+            .and_then(|a| a["browser_download_url"].as_str())
+            .filter(|url| is_github_release_url(url, repo))
+            .map(str::to_string);
         let release = Release {
-            version: item["tag_name"]
-                .as_str()
-                .unwrap_or_default()
-                .trim_start_matches('v')
-                .to_string(),
+            version: tag.to_string(),
             sig_url: format!("{exe_url}.minisig"),
             exe_url,
             exe_name,
@@ -287,7 +357,7 @@ pub(crate) fn check(channel: Channel) -> Result<Option<Release>, UpdateError> {
         &format!("https://api.github.com/repos/{repo}/releases?per_page=30"),
         &["Accept: application/vnd.github+json"],
     ) {
-        Ok(json) => pick(&json, channel, &current),
+        Ok(json) => pick(&json, repo, channel, &current),
         // The API allows 60 requests an hour per address without signing in, soon used up
         // where many people share one (a school, an office, a café) (#183).
         Err(crate::platform::http::HttpError::Status(403 | 429)) => {
@@ -396,7 +466,13 @@ fn pick_from_feed_for(
         }
         let number = tag.strip_prefix('v').unwrap_or(tag);
         let exe_name = format!("arke-{number}{suffix}");
+        if !is_plain_asset_name(&exe_name) {
+            continue;
+        }
         let exe_url = format!("https://github.com/{repo}/releases/download/{tag}/{exe_name}");
+        if !is_github_release_url(&exe_url, repo) {
+            continue;
+        }
         let content = entry
             .split_once("<content type=\"html\">")
             .and_then(|(_, rest)| rest.split_once("</content>"))
@@ -519,6 +595,12 @@ pub(crate) fn download_to(
     release: &Release,
     progress: &mut dyn FnMut(u64, Option<u64>) -> bool,
 ) -> Result<PathBuf, UpdateError> {
+    if !is_plain_asset_name(&release.exe_name) {
+        return Err(UpdateError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid release asset name",
+        )));
+    }
     std::fs::create_dir_all(dir)?;
     let target = dir.join(&release.exe_name);
     let part = part_path(&target);
@@ -2085,28 +2167,39 @@ mod tests {
         assert_eq!(v("0.2.0").channel(), Channel::Stable);
         assert_eq!(v("0.2.0-nightly.1").channel(), Channel::Nightly);
         assert!(Version::parse("garbage").is_none());
+        assert!(Version::parse("v99.0.0+\\..\\..\\evil").is_none());
+        assert!(Version::parse("1.2.3+build").is_none());
+        assert!(Version::parse("1.2.3-rc/1").is_none());
+        assert!(Version::parse("1.2.3.4").is_none());
+        assert!(Version::parse("1.2.3-").is_none());
     }
 
     #[test]
     fn picks_the_newest_release_the_channel_can_see() {
         let json = r#"[
           {"tag_name":"v0.3.0-nightly.20261112","draft":false,"body":"n","html_url":"p3",
-           "assets":[{"name":"arke-0.3.0-nightly.20261112.exe","browser_download_url":"u3","size":3},
-                     {"name":"arke-0.3.0-nightly.20261112.exe.sha256","browser_download_url":"s3"}]},
+           "assets":[{"name":"arke-0.3.0-nightly.20261112.exe","browser_download_url":"https://github.com/o/r/releases/download/v0.3.0-nightly.20261112/arke-0.3.0-nightly.20261112.exe","size":3},
+                     {"name":"arke-0.3.0-nightly.20261112.exe.sha256","browser_download_url":"https://github.com/o/r/releases/download/v0.3.0-nightly.20261112/arke-0.3.0-nightly.20261112.exe.sha256"}]},
           {"tag_name":"v0.2.0-rc.1","draft":false,"body":"r","html_url":"p2",
-           "assets":[{"name":"arke-0.2.0-rc.1.exe","browser_download_url":"u2","size":2}]},
+           "assets":[{"name":"arke-0.2.0-rc.1.exe","browser_download_url":"https://github.com/o/r/releases/download/v0.2.0-rc.1/arke-0.2.0-rc.1.exe","size":2}]},
           {"tag_name":"v0.2.0","draft":true,"body":"","html_url":"",
-           "assets":[{"name":"arke-0.2.0.exe","browser_download_url":"x","size":1}]},
+           "assets":[{"name":"arke-0.2.0.exe","browser_download_url":"https://github.com/o/r/releases/download/v0.2.0/arke-0.2.0.exe","size":1}]},
           {"tag_name":"v0.1.5","draft":false,"body":"s","html_url":"p1",
-           "assets":[{"name":"arke-0.1.5.exe","browser_download_url":"u1","size":1}]}
+           "assets":[{"name":"arke-0.1.5.exe","browser_download_url":"https://github.com/o/r/releases/download/v0.1.5/arke-0.1.5.exe","size":1}]}
         ]"#;
         // The x64 exe's assets, whatever system the test runs on.
-        let pick =
-            |json: &str, channel, current: &Version| pick_for(json, channel, current, ".exe");
+        let pick = |json: &str, channel, current: &Version| {
+            pick_for(json, "o/r", channel, current, ".exe")
+        };
         let current = v("0.1.0");
         let nightly = pick(json, Channel::Nightly, &current).unwrap();
         assert_eq!(nightly.version, "0.3.0-nightly.20261112");
-        assert_eq!(nightly.sha_url.as_deref(), Some("s3"));
+        assert_eq!(
+            nightly.sha_url.as_deref(),
+            Some(
+                "https://github.com/o/r/releases/download/v0.3.0-nightly.20261112/arke-0.3.0-nightly.20261112.exe.sha256"
+            )
+        );
         assert_eq!(
             pick(json, Channel::Rc, &current).unwrap().version,
             "0.2.0-rc.1"
@@ -2121,6 +2214,62 @@ mod tests {
             "already up to date"
         );
         assert!(pick("not json", Channel::Stable, &current).is_none());
+    }
+
+    #[test]
+    fn rejects_traversal_tags_and_untrusted_download_urls() {
+        let hostile_tag = r#"[{"tag_name":"v99.0.0+\\..\\..\\evil","draft":false,"body":"","html_url":"p",
+           "assets":[{"name":"arke-99.0.0+\\..\\..\\evil.exe","browser_download_url":"https://github.com/o/r/releases/download/v99.0.0/arke.exe","size":1}]}]"#;
+        assert!(pick_for(hostile_tag, "o/r", Channel::Stable, &v("0.1.0"), ".exe").is_none());
+
+        let hostile_url = r#"[{"tag_name":"v99.0.0","draft":false,"body":"","html_url":"p",
+           "assets":[{"name":"arke-99.0.0.exe","browser_download_url":"https://evil.example/arke-99.0.0.exe","size":1}]}]"#;
+        assert!(pick_for(hostile_url, "o/r", Channel::Stable, &v("0.1.0"), ".exe").is_none());
+
+        let ssrf_url = r#"[{"tag_name":"v99.0.0","draft":false,"body":"","html_url":"p",
+           "assets":[{"name":"arke-99.0.0.exe","browser_download_url":"https://169.254.169.254/latest","size":1}]}]"#;
+        assert!(pick_for(ssrf_url, "o/r", Channel::Stable, &v("0.1.0"), ".exe").is_none());
+
+        // A single entry with a non-string tag_name must not abort picking a valid release.
+        let mixed = r#"[
+          {"tag_name":123,"draft":false,"assets":[]},
+          {"tag_name":"v0.2.0","draft":false,"body":"","html_url":"p",
+           "assets":[{"name":"arke-0.2.0.exe","browser_download_url":"https://github.com/O/R/releases/download/v0.2.0/arke-0.2.0.exe","size":1}]}
+        ]"#;
+        assert_eq!(
+            pick_for(mixed, "o/r", Channel::Stable, &v("0.1.0"), ".exe")
+                .unwrap()
+                .version,
+            "0.2.0"
+        );
+
+        for bad_url in [
+            "https://github.com/o/r/releases/download/v1.0.0/arke.exe?x=1",
+            "https://github.com/o/r/releases/download/v1.0.0/arke.exe#frag",
+            "https://github.com/o/r/releases/download/v1.0.0/sub/arke.exe",
+            "https://github.com/o/r/releases/download/v1.0.0/%2e%2e/arke.exe",
+            "https://github.com.evil.example/o/r/releases/download/v1.0.0/arke.exe",
+            "http://github.com/o/r/releases/download/v1.0.0/arke.exe",
+        ] {
+            assert!(!is_github_release_url(bad_url, "o/r"), "{bad_url}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let bad = Release {
+            version: "99.0.0".into(),
+            exe_url: "https://github.com/o/r/releases/download/v99.0.0/arke-99.0.0.exe".into(),
+            exe_name: r"..\..\evil.exe".into(),
+            size: 1,
+            sha_url: None,
+            sig_url: "https://github.com/o/r/releases/download/v99.0.0/arke-99.0.0.exe.minisig"
+                .into(),
+            notes: String::new(),
+            page: String::new(),
+        };
+        assert!(matches!(
+            download_to(dir.path(), &bad, &mut |_, _| true),
+            Err(UpdateError::Io(err)) if err.kind() == std::io::ErrorKind::InvalidInput
+        ));
     }
 
     /// With the API's hourly limit used up, the releases feed gives the same choice; the files'
@@ -2269,7 +2418,7 @@ mod tests {
             (v("0.3.0"), Channel::Rc),
             (v("0.5.2"), Channel::Stable),
         ] {
-            let api = pick_for(&json, channel, &current, "-setup.exe").unwrap();
+            let api = pick_for(&json, "Koimsurai/Arke", channel, &current, "-setup.exe").unwrap();
             let from_feed =
                 pick_from_feed_for(&feed, "Koimsurai/Arke", channel, &current, "-setup.exe")
                     .unwrap();
@@ -2280,7 +2429,10 @@ mod tests {
             );
             assert!(!from_feed.notes.is_empty());
         }
-        assert!(pick(&json, Channel::Stable, &v("0.3.0")).is_none_or(|r| !r.version.contains('-')));
+        assert!(
+            pick(&json, "Koimsurai/Arke", Channel::Stable, &v("0.3.0"))
+                .is_none_or(|r| !r.version.contains('-'))
+        );
         let latest = pick_from_feed_for(
             &feed,
             "Koimsurai/Arke",
@@ -2341,29 +2493,36 @@ mod tests {
     fn picks_the_exe_for_this_architecture() {
         let json = r#"[
           {"tag_name":"v0.3.0","draft":false,"body":"","html_url":"p",
-           "assets":[{"name":"arke-0.3.0-arm64.exe","browser_download_url":"a","size":2},
-                     {"name":"arke-0.3.0-arm64.exe.sha256","browser_download_url":"as"},
-                     {"name":"arke-0.3.0.exe","browser_download_url":"x","size":1},
-                     {"name":"arke-0.3.0.exe.sha256","browser_download_url":"xs"}]},
+           "assets":[{"name":"arke-0.3.0-arm64.exe","browser_download_url":"https://github.com/o/r/releases/download/v0.3.0/arke-0.3.0-arm64.exe","size":2},
+                     {"name":"arke-0.3.0-arm64.exe.sha256","browser_download_url":"https://github.com/o/r/releases/download/v0.3.0/arke-0.3.0-arm64.exe.sha256"},
+                     {"name":"arke-0.3.0.exe","browser_download_url":"https://github.com/o/r/releases/download/v0.3.0/arke-0.3.0.exe","size":1},
+                     {"name":"arke-0.3.0.exe.sha256","browser_download_url":"https://github.com/o/r/releases/download/v0.3.0/arke-0.3.0.exe.sha256"}]},
           {"tag_name":"v0.2.0","draft":false,"body":"","html_url":"p",
-           "assets":[{"name":"arke-0.2.0.exe","browser_download_url":"old","size":1}]}
+           "assets":[{"name":"arke-0.2.0.exe","browser_download_url":"https://github.com/o/r/releases/download/v0.2.0/arke-0.2.0.exe","size":1}]}
         ]"#;
         let current = v("0.1.0");
-        let x64 = pick_for(json, Channel::Stable, &current, ".exe").unwrap();
+        let x64 = pick_for(json, "o/r", Channel::Stable, &current, ".exe").unwrap();
         assert_eq!(
             (x64.exe_url.as_str(), x64.sha_url.as_deref()),
-            ("x", Some("xs"))
+            (
+                "https://github.com/o/r/releases/download/v0.3.0/arke-0.3.0.exe",
+                Some("https://github.com/o/r/releases/download/v0.3.0/arke-0.3.0.exe.sha256")
+            )
         );
-        let arm = pick_for(json, Channel::Stable, &current, "-arm64.exe").unwrap();
+        let arm = pick_for(json, "o/r", Channel::Stable, &current, "-arm64.exe").unwrap();
         assert_eq!(
             (arm.exe_url.as_str(), arm.sha_url.as_deref()),
-            ("a", Some("as"))
+            (
+                "https://github.com/o/r/releases/download/v0.3.0/arke-0.3.0-arm64.exe",
+                Some("https://github.com/o/r/releases/download/v0.3.0/arke-0.3.0-arm64.exe.sha256")
+            )
         );
         // An ARM64 build skips releases that only have the x64 exe.
-        assert!(pick_for(json, Channel::Stable, &v("0.3.0"), "-arm64.exe").is_none());
+        assert!(pick_for(json, "o/r", Channel::Stable, &v("0.3.0"), "-arm64.exe").is_none());
         assert_eq!(
             pick_for(
                 &json.replace("arke-0.3.0-arm64", "gone"),
+                "o/r",
                 Channel::Stable,
                 &current,
                 "-arm64.exe"
@@ -2377,27 +2536,34 @@ mod tests {
     fn an_installed_copy_updates_through_the_installer() {
         let json = r#"[
           {"tag_name":"v0.4.0","draft":false,"body":"","html_url":"p",
-           "assets":[{"name":"arke-0.4.0.exe","browser_download_url":"x","size":1},
-                     {"name":"arke-0.4.0-setup.exe","browser_download_url":"s","size":3},
-                     {"name":"arke-0.4.0-setup.exe.sha256","browser_download_url":"ss"},
-                     {"name":"arke-0.4.0-arm64-setup.exe","browser_download_url":"as","size":4}]},
+           "assets":[{"name":"arke-0.4.0.exe","browser_download_url":"https://github.com/o/r/releases/download/v0.4.0/arke-0.4.0.exe","size":1},
+                     {"name":"arke-0.4.0-setup.exe","browser_download_url":"https://github.com/o/r/releases/download/v0.4.0/arke-0.4.0-setup.exe","size":3},
+                     {"name":"arke-0.4.0-setup.exe.sha256","browser_download_url":"https://github.com/o/r/releases/download/v0.4.0/arke-0.4.0-setup.exe.sha256"},
+                     {"name":"arke-0.4.0-arm64-setup.exe","browser_download_url":"https://github.com/o/r/releases/download/v0.4.0/arke-0.4.0-arm64-setup.exe","size":4}]},
           {"tag_name":"v0.3.0","draft":false,"body":"","html_url":"p",
-           "assets":[{"name":"arke-0.3.0.exe","browser_download_url":"old","size":1}]}
+           "assets":[{"name":"arke-0.3.0.exe","browser_download_url":"https://github.com/o/r/releases/download/v0.3.0/arke-0.3.0.exe","size":1}]}
         ]"#;
         let current = v("0.2.0");
-        let setup = pick_for(json, Channel::Stable, &current, "-setup.exe").unwrap();
+        let setup = pick_for(json, "o/r", Channel::Stable, &current, "-setup.exe").unwrap();
         assert_eq!(
             (
                 setup.exe_url.as_str(),
                 setup.sha_url.as_deref(),
                 setup.exe_name.as_str()
             ),
-            ("s", Some("ss"), "arke-0.4.0-setup.exe")
+            (
+                "https://github.com/o/r/releases/download/v0.4.0/arke-0.4.0-setup.exe",
+                Some("https://github.com/o/r/releases/download/v0.4.0/arke-0.4.0-setup.exe.sha256"),
+                "arke-0.4.0-setup.exe"
+            )
         );
-        let arm = pick_for(json, Channel::Stable, &current, "-arm64-setup.exe").unwrap();
-        assert_eq!(arm.exe_url, "as");
+        let arm = pick_for(json, "o/r", Channel::Stable, &current, "-arm64-setup.exe").unwrap();
+        assert_eq!(
+            arm.exe_url,
+            "https://github.com/o/r/releases/download/v0.4.0/arke-0.4.0-arm64-setup.exe"
+        );
         // Releases from before the installer have none: an installed copy waits for one.
-        assert!(pick_for(json, Channel::Stable, &v("0.4.0"), "-setup.exe").is_none());
+        assert!(pick_for(json, "o/r", Channel::Stable, &v("0.4.0"), "-setup.exe").is_none());
         assert!(is_setup(Path::new(r"C:\u\arke-0.4.0-setup.exe")));
         assert!(is_setup(Path::new(r"C:\u\arke-0.4.0-arm64-setup.exe")));
         assert!(!is_setup(Path::new(r"C:\u\arke-0.4.0.exe")));
@@ -2471,28 +2637,41 @@ mod tests {
         }
         let json = r#"[
           {"tag_name":"v0.14.0","draft":false,"body":"","html_url":"p",
-           "assets":[{"name":"arke-0.14.0.exe","browser_download_url":"x","size":1},
-                     {"name":"arke-0.14.0-linux-aarch64.tar.gz","browser_download_url":"a","size":2},
-                     {"name":"arke-0.14.0-linux-x86_64.tar.gz","browser_download_url":"t","size":3},
-                     {"name":"arke-0.14.0-linux-x86_64.tar.gz.sha256","browser_download_url":"ts"},
-                     {"name":"arke-0.14.0-linux-x86_64.deb","browser_download_url":"d","size":4}]}
+           "assets":[{"name":"arke-0.14.0.exe","browser_download_url":"https://github.com/o/r/releases/download/v0.14.0/arke-0.14.0.exe","size":1},
+                     {"name":"arke-0.14.0-linux-aarch64.tar.gz","browser_download_url":"https://github.com/o/r/releases/download/v0.14.0/arke-0.14.0-linux-aarch64.tar.gz","size":2},
+                     {"name":"arke-0.14.0-linux-x86_64.tar.gz","browser_download_url":"https://github.com/o/r/releases/download/v0.14.0/arke-0.14.0-linux-x86_64.tar.gz","size":3},
+                     {"name":"arke-0.14.0-linux-x86_64.tar.gz.sha256","browser_download_url":"https://github.com/o/r/releases/download/v0.14.0/arke-0.14.0-linux-x86_64.tar.gz.sha256"},
+                     {"name":"arke-0.14.0-linux-x86_64.deb","browser_download_url":"https://github.com/o/r/releases/download/v0.14.0/arke-0.14.0-linux-x86_64.deb","size":4}]}
         ]"#;
-        let tarball =
-            pick_for(json, Channel::Stable, &v("0.13.0"), "-linux-x86_64.tar.gz").unwrap();
+        let tarball = pick_for(
+            json,
+            "o/r",
+            Channel::Stable,
+            &v("0.13.0"),
+            "-linux-x86_64.tar.gz",
+        )
+        .unwrap();
         assert_eq!(
             (
                 tarball.exe_url.as_str(),
                 tarball.sha_url.as_deref(),
                 tarball.sig_url.as_str()
             ),
-            ("t", Some("ts"), "t.minisig")
+            (
+                "https://github.com/o/r/releases/download/v0.14.0/arke-0.14.0-linux-x86_64.tar.gz",
+                Some(
+                    "https://github.com/o/r/releases/download/v0.14.0/arke-0.14.0-linux-x86_64.tar.gz.sha256"
+                ),
+                "https://github.com/o/r/releases/download/v0.14.0/arke-0.14.0-linux-x86_64.tar.gz.minisig"
+            )
         );
         // A release from before the Linux tarballs has nothing for a Linux copy.
         let windows_only = r#"[{"tag_name":"v0.14.0","draft":false,"body":"","html_url":"p",
-           "assets":[{"name":"arke-0.14.0.exe","browser_download_url":"x","size":1}]}]"#;
+           "assets":[{"name":"arke-0.14.0.exe","browser_download_url":"https://github.com/o/r/releases/download/v0.14.0/arke-0.14.0.exe","size":1}]}]"#;
         assert!(
             pick_for(
                 windows_only,
+                "o/r",
                 Channel::Stable,
                 &v("0.13.0"),
                 "-linux-x86_64.tar.gz"
