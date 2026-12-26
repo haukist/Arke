@@ -503,20 +503,33 @@ impl Disk {
         });
     }
 
+    /// Creates the thumbnail cache directory (`0o700` on Unix) and opens its lock file (`0o600` on
+    /// Unix).
+    fn open_private_lock(dir: &Path) -> Option<File> {
+        if let Err(err) = fs::create_dir_all(dir) {
+            log::warn!("thumbnail cache {}: {err}", dir.display());
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
+        let mut lock_opts = File::options();
+        lock_opts.create(true).write(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            lock_opts.mode(0o600);
+        }
+        lock_opts.open(dir.join(LOCK_NAME)).ok()
+    }
+
     /// Takes the folder and reads where everything is: the index (about 30 bytes per thumbnail),
     /// then the records appended after it was saved (at most [`SAVE_EVERY`]). Segment files the
     /// index knows aren't opened until read from.
     fn open(&self) -> Option<Pack> {
-        if let Err(err) = fs::create_dir_all(&self.dir) {
-            log::warn!("thumbnail cache {}: {err}", self.dir.display());
-            return None;
-        }
-        let lock = File::options()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(self.dir.join(LOCK_NAME))
-            .ok()?;
+        let lock = Self::open_private_lock(&self.dir)?;
         if lock.try_lock().is_err() {
             log::info!("thumbnail cache in use by another Arke: thumbnails stay in memory");
             return None;
@@ -707,11 +720,14 @@ impl Disk {
         if full {
             let seq = pack.next_seq;
             let path = segment_path(&self.dir, seq);
-            let file = File::options()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(&path)?;
+            let mut opts = File::options();
+            opts.read(true).write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.mode(0o600);
+            }
+            let file = opts.open(&path)?;
             // Now, not `used`: a kept thumbnail appended again keeps its older tick.
             let created = self.tick.fetch_add(1, Ordering::Relaxed);
             let mut head = [0u8; SEGMENT_HEADER as usize];
@@ -751,7 +767,23 @@ impl Disk {
         let _one = self.saving.lock();
         let path = self.dir.join(INDEX_NAME);
         let tmp = path.with_extension("index.tmp");
-        let saved = fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, &path));
+        let write_tmp = || -> io::Result<()> {
+            let mut opts = File::options();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
+            io::Write::write_all(&mut file, bytes)
+        };
+        let saved = write_tmp().and_then(|()| fs::rename(&tmp, &path));
         if let Err(err) = saved {
             log::debug!("thumbnail cache index: {err}");
             let _ = fs::remove_file(&tmp);

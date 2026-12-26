@@ -699,10 +699,14 @@ impl Remotes {
     ) -> RemoteResult<()> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let new = |path: &Path| {
-            std::fs::File::options()
-                .write(true)
-                .create_new(true)
-                .open(path)
+            let mut opts = std::fs::File::options();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.mode(0o600);
+            }
+            opts.open(path)
         };
         let (out, part) = match new(dest) {
             Ok(out) => (out, None),
@@ -905,8 +909,9 @@ impl Remotes {
         let digest = sha2::Sha256::digest(parent.to_string().as_bytes());
         let folder = arke_core::format::hex(&digest[..8]);
         let dir = self.cache_dir.join(folder);
-        std::fs::create_dir_all(&dir)?;
-        let local = dir.join(local_name(&entry.name));
+        create_private_dir(&dir)?;
+        let safe_name = local_name(&entry.name);
+        let local = dir.join(&safe_name);
         if let Ok(meta) = std::fs::metadata(&local)
             && meta.len() == entry.size
             && same_time(meta.modified().ok(), entry.modified)
@@ -914,10 +919,13 @@ impl Remotes {
             mark_used(&local);
             return Ok(local);
         }
-        let part = local.with_extension("arke-part");
+        let part = unique_part_path(&dir);
         self.download_file_bounded(url, &part, entry.modified, max, &NoProgress)?;
         let _ = std::fs::remove_file(&local);
-        std::fs::rename(&part, &local)?;
+        if let Err(err) = std::fs::rename(&part, &local) {
+            let _ = std::fs::remove_file(&part);
+            return Err(err.into());
+        }
         Ok(local)
     }
 
@@ -945,6 +953,31 @@ impl Remotes {
     pub const fn is_dav(url: &RemoteUrl) -> bool {
         matches!(url.scheme, Scheme::Dav | Scheme::Davs)
     }
+}
+
+/// Creates a cache directory with mode `0o700` on Unix, refusing symlinks.
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if !std::fs::symlink_metadata(dir)?.file_type().is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "remote cache directory must not be a symlink",
+            ));
+        }
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Returns a short, unique temporary download path inside `dir` so concurrent fetches never
+/// collide and long remote filenames cannot exceed `NAME_MAX`.
+fn unique_part_path(dir: &Path) -> PathBuf {
+    static PART_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = PART_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    dir.join(format!(".arke-{}-{n}.part", std::process::id()))
 }
 
 /// Sets a cached copy's last access time to now: the app prunes the cache by when a copy was
@@ -1150,5 +1183,15 @@ mod tests {
         assert!(w.write_all(b"f").is_err());
         assert!(exceeded);
         assert_eq!(buf, b"abcde");
+    }
+
+    #[test]
+    fn unique_part_paths_do_not_collide() {
+        let dir = Path::new("/tmp/cache");
+        let a = unique_part_path(dir);
+        let b = unique_part_path(dir);
+        assert_ne!(a, b);
+        assert_eq!(a.parent(), Some(dir));
+        assert_eq!(b.parent(), Some(dir));
     }
 }

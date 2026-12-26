@@ -278,10 +278,64 @@ pub(crate) fn bin_usage_dir() -> Option<PathBuf> {
     local_file("bin-usage")
 }
 
-/// `remote` in Arke's temp folder: where remote files are downloaded to. Always has a value (the
-/// temp folder falls back to the Windows folder, or to `/tmp`).
+/// Picks the per-user remote download cache path from environment candidates (Unix logic, kept
+/// platform-independent so unit tests run everywhere).
+#[cfg(any(unix, test))]
+fn remote_cache_dir_from(
+    runtime: Option<&str>,
+    cache: Option<&str>,
+    home: Option<&str>,
+    tmp: &Path,
+    uid: u32,
+) -> PathBuf {
+    let abs = |val: Option<&str>| {
+        val.map(str::trim)
+            .filter(|s| s.starts_with('/'))
+            .map(PathBuf::from)
+    };
+    if let Some(dir) = abs(runtime) {
+        return dir.join(APP_DIR).join("remote");
+    }
+    if let Some(dir) = abs(cache) {
+        return dir.join(APP_DIR).join("remote");
+    }
+    if let Some(dir) = abs(home) {
+        return dir.join(".cache").join(APP_DIR).join("remote");
+    }
+    tmp.join(format!("{APP_DIR}-{uid}")).join("remote")
+}
+
+/// `remote` in Arke's private per-user temp/cache folder: where remote files are downloaded to.
+/// Always has a value. On Unix this prefers `$XDG_RUNTIME_DIR` (if owned by the current user),
+/// then `$XDG_CACHE_HOME`, then `$HOME/.cache`, and finally `<tmp>/arke-<uid>/remote`, avoiding a
+/// predictable shared `/tmp/arke/remote` path.
 pub fn remote_cache_dir() -> PathBuf {
-    std::env::temp_dir().join(APP_DIR).join("remote")
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        // SAFETY: `geteuid` has no preconditions and always succeeds.
+        let uid = unsafe { libc::geteuid() };
+        let var = |name: &str| std::env::var(name).ok();
+        let runtime = var("XDG_RUNTIME_DIR").filter(|dir| {
+            let p = Path::new(dir);
+            p.is_absolute()
+                && std::fs::symlink_metadata(p)
+                    .is_ok_and(|meta| meta.file_type().is_dir() && meta.uid() == uid)
+        });
+        let cache = var("XDG_CACHE_HOME");
+        let home = var("HOME");
+        remote_cache_dir_from(
+            runtime.as_deref(),
+            cache.as_deref(),
+            home.as_deref(),
+            &std::env::temp_dir(),
+            uid,
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir().join(APP_DIR).join("remote")
+    }
 }
 
 #[cfg(test)]
@@ -363,7 +417,37 @@ mod tests {
 
     #[test]
     fn remote_downloads_go_to_the_temp_folder() {
-        assert!(remote_cache_dir().ends_with(Path::new(APP_DIR).join("remote")));
+        assert!(remote_cache_dir().ends_with("remote"));
+    }
+
+    #[test]
+    fn unix_remote_cache_dir_prefers_runtime_then_cache_then_home_then_uid_tmp() {
+        let tmp = Path::new("/tmp");
+        assert_eq!(
+            remote_cache_dir_from(
+                Some("/run/user/1000"),
+                Some("/var/cache"),
+                Some("/home/me"),
+                tmp,
+                1000
+            ),
+            PathBuf::from("/run/user/1000").join(APP_DIR).join("remote")
+        );
+        assert_eq!(
+            remote_cache_dir_from(None, Some("/var/cache"), Some("/home/me"), tmp, 1000),
+            PathBuf::from("/var/cache").join(APP_DIR).join("remote")
+        );
+        assert_eq!(
+            remote_cache_dir_from(None, Some("relative"), Some("/home/me"), tmp, 1000),
+            PathBuf::from("/home/me")
+                .join(".cache")
+                .join(APP_DIR)
+                .join("remote")
+        );
+        assert_eq!(
+            remote_cache_dir_from(None, None, None, tmp, 1000),
+            tmp.join(format!("{APP_DIR}-1000")).join("remote")
+        );
     }
 
     /// An XDG variable wins when it is an absolute path; otherwise the folder is in the home
