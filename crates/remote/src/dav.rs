@@ -842,12 +842,7 @@ mod tests {
             }
         }
         let url = RemoteUrl::from_path(std::path::Path::new("https://example.com/dav/")).unwrap();
-        let client = DavClient::new(
-            &url,
-            None,
-            Arc::new(FixedBody(NEXTCLOUD.as_bytes())),
-            false,
-        );
+        let client = DavClient::new(&url, None, Arc::new(FixedBody(NEXTCLOUD.as_bytes())), false);
         assert!(
             client
                 .propfind_with_limit("/", "1", NEXTCLOUD.len())
